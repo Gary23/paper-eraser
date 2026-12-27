@@ -222,7 +222,7 @@ def _detect_and_validate_image(
 
 
 def _parse_bool_field(raw: Any, *, default: bool) -> bool:
-    if raw is None:
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
         return default
     if not isinstance(raw, str):
         raise InvalidImageError("Invalid boolean upload field.")
@@ -269,6 +269,7 @@ _ERASE_OPENAPI_EXTRA: dict[str, Any] = {
                         "manual_rotation_degrees": {
                             "type": "integer",
                             "enum": [0, 90, 180, 270],
+                            "nullable": True,
                         },
                         "manual_crop_rect": {
                             "type": "string",
@@ -287,7 +288,10 @@ def _parse_manual_rotation(raw: object) -> int | None:
         return None
     if not isinstance(raw, str):
         raise InvalidImageError("Invalid manual rotation.")
-    angle = _MANUAL_ROTATIONS.get(raw.strip(" \t"))
+    stripped = raw.strip(" \t")
+    if not stripped:
+        return None
+    angle = _MANUAL_ROTATIONS.get(stripped)
     if angle is None:
         raise InvalidImageError("Invalid manual rotation.")
     return angle
@@ -305,7 +309,11 @@ def _crop_object(pairs: list[tuple[str, Any]]) -> NormalizedCropRect:
 def _parse_manual_crop(raw: object) -> NormalizedCropRect | None:
     if raw is None:
         return None
-    if not isinstance(raw, str) or len(raw) > _MAX_CROP_JSON_CHARS:
+    if not isinstance(raw, str):
+        raise InvalidImageError("Expected a valid JSON crop rectangle.")
+    if not raw.strip():
+        return None
+    if len(raw) > _MAX_CROP_JSON_CHARS:
         raise InvalidImageError("Expected a valid JSON crop rectangle.")
     try:
         rect = json.loads(raw, object_pairs_hook=_crop_object)
@@ -428,6 +436,8 @@ def _register_error_handlers(app: FastAPI, settings: AppSettings) -> None:
     @app.exception_handler(PaperEraserError)
     async def handle_domain_error(_request: Request, exc: PaperEraserError) -> JSONResponse:
         status, message = _ERROR_RESPONSES.get(exc.code, (500, "Erase gateway failed."))
+        if isinstance(exc, InvalidImageError):
+            message = exc.message
         request_id = exc.provider_request_id
         if request_id and any(
             credential and credential in request_id

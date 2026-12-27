@@ -231,6 +231,20 @@ class TestApiGateway(unittest.TestCase):
 
     def test_manual_rotation_and_crop_round_trip(self) -> None:
         with TestClient(create_app(AppSettings())) as client:
+            blank_optional = client.post(
+                "/api/v1/erase",
+                files={"file": ("paper.png", _make_image("PNG", 320, 240), "image/png")},
+                data={
+                    "task_id": "",
+                    "auto_orient": "",
+                    "auto_crop_dewarp": "",
+                    "normalize_size": "",
+                    "max_long_edge_px": "",
+                    "manual_rotation_degrees": "",
+                    "manual_crop_rect": "",
+                },
+            )
+            self.assertEqual(blank_optional.status_code, 200)
             response = client.post(
                 "/api/v1/erase",
                 files=JPEG_UPLOAD,
