@@ -261,11 +261,11 @@ _ERASE_OPENAPI_EXTRA: dict[str, Any] = {
                     "properties": {
                         "file": {"type": "string", "format": "binary"},
                         "mode": {"type": "string", "default": EraseMode.RAW_ERASE.value},
-                        "task_id": {"type": "string"},
+                        "task_id": {"type": "string", "default": "", "nullable": True},
                         "auto_orient": {"type": "boolean", "default": True},
                         "auto_crop_dewarp": {"type": "boolean", "default": True},
                         "normalize_size": {"type": "boolean", "default": True},
-                        "max_long_edge_px": {"type": "integer", "minimum": 1},
+                        "max_long_edge_px": {"type": "integer", "minimum": 1, "nullable": True},
                         "manual_rotation_degrees": {
                             "type": "integer",
                             "enum": [0, 90, 180, 270],
@@ -273,7 +273,9 @@ _ERASE_OPENAPI_EXTRA: dict[str, Any] = {
                         },
                         "manual_crop_rect": {
                             "type": "string",
-                            "description": 'JSON object, e.g. {"left":0.05,"top":0.02,"right":0.96,"bottom":0.90}',
+                            "default": "",
+                            "nullable": True,
+                            "description": 'Optional JSON object with double quotes, e.g. {"left":0.05,"top":0.02,"right":0.96,"bottom":0.90}',
                         },
                     },
                 }
