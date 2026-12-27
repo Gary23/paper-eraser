@@ -179,6 +179,11 @@ class TextInEraserProvider:
                 "TextIn insufficient balance (code=40003).",
                 provider_request_id=request_id,
             )
+        if code in {40301, 40302}:
+            raise ProviderClientError(
+                f"TextIn client image error (code={code}).",
+                provider_request_id=request_id,
+            )
         if code in {401, 403} or code // 100 in {401, 403}:
             raise ProviderAuthError(
                 f"TextIn authentication error (code={code}).",
@@ -212,6 +217,7 @@ class TextInEraserProvider:
             started = time.monotonic()
             request_id: str | None = None
             duration_ms: int | None = None
+            error_detail: str | None = None
             try:
                 output = self._erase_once(preprocessed_image, headers)
                 request_id = output.provider_request_id
@@ -219,6 +225,7 @@ class TextInEraserProvider:
                 return output
             except EraserProviderError as exc:
                 request_id = exc.provider_request_id
+                error_detail = exc.message
                 if (
                     not isinstance(exc, ProviderTransientError)
                     or attempt >= self._settings.max_retries
@@ -232,10 +239,11 @@ class TextInEraserProvider:
                     "x_request_id": request_id or "",
                     "duration_ms": duration_ms,
                     "attempt": attempt + 1,
+                    "error_detail": error_detail or "ok",
                 }
                 logger.info(
                     "provider=%(provider)s x_request_id=%(x_request_id)s "
-                    "duration_ms=%(duration_ms)s attempt=%(attempt)s",
+                    "duration_ms=%(duration_ms)s attempt=%(attempt)s status=%(error_detail)s",
                     fields,
                     extra=fields,
                 )
