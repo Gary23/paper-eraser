@@ -1,0 +1,173 @@
+"""Backend HTTP Gateway DTO schemas (aligned with Android & TS contract layers).
+
+Security boundary:
+  - Responses NEVER contain TextIn credentials, auth headers, or raw upstream secrets.
+  - Only safe diagnostics (``provider_name``, ``provider_request_id``, timings) are returned.
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+from typing import Any
+
+from paper_eraser.domain.models import (
+    CanonicalCoordinateSpace,
+    ClientUploadConstraints,
+    EraseTaskResult,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ClientUploadConstraintsDTO:
+    """Serialized mobile upload constraints & client-side pre-compression hints."""
+
+    max_upload_bytes: int
+    recommended_max_long_edge_px: int
+    recommended_jpeg_quality: int
+    accepted_input_formats: tuple[str, ...]
+    normalized_output_formats: tuple[str, ...]
+    recommend_client_exif_orient: bool
+
+    @classmethod
+    def from_domain(
+        cls,
+        constraints: ClientUploadConstraints,
+    ) -> ClientUploadConstraintsDTO:
+        return cls(
+            max_upload_bytes=constraints.max_upload_bytes,
+            recommended_max_long_edge_px=constraints.recommended_max_long_edge_px,
+            recommended_jpeg_quality=constraints.recommended_jpeg_quality,
+            accepted_input_formats=tuple(fmt.value for fmt in constraints.accepted_input_formats),
+            normalized_output_formats=tuple(
+                fmt.value for fmt in constraints.normalized_output_formats
+            ),
+            recommend_client_exif_orient=constraints.recommend_client_exif_orient,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True, slots=True)
+class HealthStatusDTO:
+    """Response payload for ``GET /api/v1/health``."""
+
+    status: str
+    supported_modes: tuple[str, ...]
+    provider_name: str
+    artifact_url_prefix: str
+    upload_constraints: ClientUploadConstraintsDTO
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True, slots=True)
+class CoordinateSpaceDTO:
+    """Serialized canonical coordinate space shared by erased & restore_source layers."""
+
+    width: int
+    height: int
+    rotation_applied_degrees: int
+    cropped: bool
+    dewarped: bool
+    scale_factor: float
+
+    @classmethod
+    def from_domain(cls, space: CanonicalCoordinateSpace) -> CoordinateSpaceDTO:
+        return cls(
+            width=space.width,
+            height=space.height,
+            rotation_applied_degrees=space.rotation_applied_degrees,
+            cropped=space.cropped,
+            dewarped=space.dewarped,
+            scale_factor=space.scale_factor,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ManualFallbackDTO:
+    """Payload contract powering frontend Canvas Manual Brush Fallback."""
+
+    erased_artifact_id: str
+    erased_image_url: str
+    restore_source_artifact_id: str
+    restore_source_image_url: str
+    coordinate_space: CoordinateSpaceDTO
+    supported_tools: tuple[str, ...]
+    recommended_background_hex: str
+
+
+@dataclass(frozen=True, slots=True)
+class EraseTimingsDTO:
+    """Stage-level latency breakdown (milliseconds)."""
+
+    preprocess_ms: int
+    provider_ms: int
+    total_ms: int
+
+
+@dataclass(frozen=True, slots=True)
+class EraseResponseDTO:
+    """JSON response contract for ``POST /api/v1/erase``."""
+
+    task_id: str
+    mode: str
+    status: str
+    original_artifact_id: str
+    preprocessed_artifact_id: str
+    erased_artifact_id: str
+    fallback: ManualFallbackDTO
+    provider_name: str
+    provider_request_id: str
+    timings: EraseTimingsDTO
+
+    @classmethod
+    def from_task_result(
+        cls,
+        result: EraseTaskResult,
+        *,
+        artifact_url_prefix: str = "/api/v1/artifacts",
+    ) -> EraseResponseDTO:
+        prefix = artifact_url_prefix.rstrip("/")
+        bundle = result.fallback_bundle
+        return cls(
+            task_id=result.task_id,
+            mode=result.mode.value,
+            status=result.status.value,
+            original_artifact_id=result.original_artifact_id,
+            preprocessed_artifact_id=result.preprocessed_artifact_id,
+            erased_artifact_id=result.erased_artifact_id,
+            fallback=ManualFallbackDTO(
+                erased_artifact_id=bundle.erased_artifact_id,
+                erased_image_url=f"{prefix}/{bundle.erased_artifact_id}",
+                restore_source_artifact_id=bundle.restore_source_artifact_id,
+                restore_source_image_url=f"{prefix}/{bundle.restore_source_artifact_id}",
+                coordinate_space=CoordinateSpaceDTO.from_domain(bundle.coordinate_space),
+                supported_tools=tuple(tool.value for tool in bundle.supported_tools),
+                recommended_background_hex=bundle.recommended_background_hex,
+            ),
+            provider_name=result.provider_name,
+            provider_request_id=result.provider_request_id,
+            timings=EraseTimingsDTO(
+                preprocess_ms=result.preprocess_duration_ms,
+                provider_ms=result.provider_duration_ms,
+                total_ms=result.total_duration_ms,
+            ),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True, slots=True)
+class ApiErrorDTO:
+    """Standardized API error envelope."""
+
+    code: str
+    message: str
+    retryable: bool
+    provider_request_id: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)

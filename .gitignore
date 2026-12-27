@@ -1,0 +1,49 @@
+# Environment & secrets (NEVER commit real credentials)
+.env
+.env.*
+!.env.example
+
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+dist/
+build/
+*.egg-info/
+
+# Frontend dependencies & build artifacts
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+frontend/*.tsbuildinfo
+
+# Android build artifacts & local signing/SDK config
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+*.apk
+*.aab
+*.keystore
+*.jks
+
+# Runtime logs & temporary image artifacts
+logs/
+*.log
+tmp/
+artifacts/
+data/uploads/
+data/outputs/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

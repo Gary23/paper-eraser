@@ -1,0 +1,105 @@
+# Paper Eraser（试卷手写擦除系统）
+
+面向拍照试卷/练习册场景的**手写笔迹擦除应用**，旨在自动去除铅笔、中性笔、红笔批改及背页透印，完整保留印刷体题目、公式与彩色插图，还原可二次练习或打印的洁净空白试卷。
+
+## 当前批次范围（Phase 1：架构初始化）
+
+* **核心引擎**：基于前期 8 张真实小学练习册照片的横向对比实测（TextIn vs 百度智能云 V2 vs 有道智云），选定 **合合信息 TextIn (`handwritten_erase`)** 作为核心擦除引擎。
+* **本批次交付目标**：**仅完成项目架构初始化与骨架搭建**（目录规范、分层接口契约、配置规范、ADR 架构文档与基础校验），**暂不实现完整 App 业务逻辑与 UI**。
+* **暂缓范围**：双模式（“题干重构 + 原版配图”）留待下一批次考虑，当前仅在架构接口层保留扩展位。
+
+## 知识库导航
+
+项目内的技术调研、实测数据与接口规范统一沉淀在 `docs/kb/`：
+* [01-erasure-pipeline-principles.md](docs/kb/01-erasure-pipeline-principles.md) — 去手写技术原理与 Phase 1 处理管线
+* [02-vendor-evaluation-textin.md](docs/kb/02-vendor-evaluation-textin.md) — 三家 API 实测对比数据与 TextIn 选型结论
+* [03-textin-api-and-security.md](docs/kb/03-textin-api-and-security.md) — TextIn 接口契约与密钥安全规范
+* [04-roadmap-phase2-dual-mode.md](docs/kb/04-roadmap-phase2-dual-mode.md) — Phase 2 双模式远期扩展预留（本批次不实现）
+
+## 项目架构与目录说明
+
+本阶段采用 **原生 Android 固定竖屏客户端（Kotlin + Jetpack Compose + CameraX + Android Canvas/Skia + MVVM/UDF） + 后端端口/适配器（Hexagonal）代理网关 + 平台无关 TypeScript 协议/编辑器参考层** 的整体架构，围绕合合信息 TextIn 实测痛点建立独立前置预处理与手动微调兜底契约，并通过 `EraseMode` 策略注册表为 Phase 2 双模式保留扩展接缝。详细决策见 [ADR-001](docs/adr/001-phase1-erase-architecture.md) 与 [ADR-002](docs/adr/002-android-portrait-client-architecture.md)。
+
+### 客户端形态定位
+
+* **`android/`（正式客户端形态 — Phase 1 架构骨架）**：面向 Android 手机固定竖屏（`android:screenOrientation="portrait"`），负责 CameraX 拍前边缘引导、端侧 EXIF 转正与长边预压缩、Android Canvas/Skia 三层画笔微调（单指涂抹 vs 双指缩放手势仲裁、长按对比）、切后台任务恢复，以及 `MediaStore` / 系统分享 / `PrintManager` 导出。
+* **`frontend/`（平台无关 TypeScript 协议与编辑器核心契约参考层）**：已彻底剥离浏览器 DOM（`HTMLCanvasElement` / `Blob` / `AbortSignal`）强耦合，作为跨端 HTTP DTO、坐标系变换与工作区状态机类型校验参考层。
+* **`backend/`（唯一 TextIn 安全代理网关与处理编排层）**：封装 TextIn 鉴权与调用、前置方向/切边拉平、临时产物存储与按 `task_id` 的断连恢复契约，**严禁任何客户端直连 TextIn**。
+
+### 核心处理链路（Phase 1：`raw_erase`）
+
+```text
+Android 固定竖屏拍照 / 相册选图
+  ──▶ [Stage 0: Android PreUploadImagePreparer] 依据 /api/v1/health 下发约束
+        EXIF 转正 + HEIC→JPEG 转码 + 长边预压缩（降低移动弱网上行耗时）
+  ──▶ [Stage 1: Backend ImagePreprocessor] 方向校正 + 自动切边拉平 + 体积归一化
+        输出: preprocessed 标准底图 + CanonicalCoordinateSpace（标准坐标系）
+  ──▶ [Stage 2: Backend EraserProvider (TextIn / Mock)] 仅由后端网关代理调用
+        输出: erased 擦除图（与 preprocessed 1:1 像素对齐），并记录 ephemeral task_id 供切后台恢复
+  ──▶ [Stage 3: ManualFallbackBundle] 输出给 Android Canvas/Skia 三层编辑器
+        支持「手动补擦画笔 (manual_erase)」「局部还原画笔 (restore_original)」
+        双指缩放/单指涂抹仲裁、长按原图对比，并导出至相册/分享/打印
+```
+
+### 仓库目录结构
+
+```text
+paper-eraser/
+├── AGENTS.md                         # AI Agent 工作边界与安全红线（含 Android 端规范）
+├── README.md                         # 项目总览、架构与知识库导航
+├── .env.example                      # 环境变量模板（含 PUBLIC_BASE_URL，密钥项仅留空占位）
+├── .gitignore                        # 忽略 .env、临时产物、运行日志、Android 构建产物与缓存
+├── pyproject.toml                    # 后端工程配置与后续阶段可选依赖规划
+├── docs/
+│   ├── adr/
+│   │   ├── 001-phase1-erase-architecture.md          # Phase 1 核心管线与六边形架构决策
+│   │   └── 002-android-portrait-client-architecture.md # 安卓固定竖屏原生客户端演进决策
+│   └── kb/                           # 技术调研、实测报告与接口规范知识库
+├── android/                          # 原生 Android 固定竖屏客户端 Phase 1 架构骨架（Kotlin/Compose）
+│   ├── README.md                     # Android 架构分层与红线说明
+│   └── app/src/main/
+│       ├── AndroidManifest.xml       # 固定竖屏声明（android:screenOrientation="portrait"）
+│       └── kotlin/com/papereraser/android/
+│           ├── core/config/          # 固定竖屏策略与后端网关地址配置（禁止直连 TextIn）
+│           ├── core/model/           # 与后端 1:1 对齐的 DTO 及 ViewportTransform / BrushStroke
+│           ├── core/network/         # EraseGatewayApi（唯一网络边界，含 task_id 恢复）
+│           ├── core/imaging/         # PreUploadImagePreparer / PaperCapturePort / PaperExportPort
+│           ├── feature/editor/       # Android Canvas/Skia 三层合成与手势仲裁契约
+│           └── feature/workspace/    # 固定竖屏 UDF 状态机（拍前引导/恢复/底部拇指区）
+├── backend/
+│   ├── src/paper_eraser/
+│   │   ├── domain/                   # 纯领域模型（含 HEIC 与 ClientUploadConstraints）、枚举、错误体系
+│   │   ├── config/                   # 类型安全配置加载（含 PUBLIC_BASE_URL）与密钥脱敏
+│   │   ├── ports/                    # 核心端口 Protocol（Preprocessor / EraserProvider / ArtifactStore / TaskResultStore）
+│   │   ├── pipeline/                 # 管线编排（RawEraseStrategy）、模式策略注册表与任务结果查询
+│   │   ├── adapters/                 # 适配器骨架桩（OpenCV / Noop / TextIn / Mock / InMemoryStore）
+│   │   └── api/                      # 后端代理网关 DTO 契约与路由控制器骨架（含 GET /api/v1/tasks/{task_id}）
+│   └── tests/                        # Python 标准库 unittest 架构契约与冒烟测试
+└── frontend/                         # 平台无关 TypeScript 协议与固定竖屏编辑器契约参考层（零 DOM 依赖）
+    ├── package.json                  # 工程配置与 typecheck 脚本
+    ├── tsconfig.json                 # 纯 ES2022 严格 TypeScript 编译检查配置（无 DOM lib）
+    └── src/
+        ├── contracts/                # 与后端对齐的 API DTO、ViewportTransform 与移动端交互模型
+        ├── services/                 # 平台无关后端网关客户端接口与骨架（BinaryPayload）
+        ├── editor/                   # 平台无关画笔引擎（坐标正逆变换）与图层合成器契约
+        └── state/                    # 固定竖屏工作区状态机契约（含切后台恢复与安全区状态）
+```
+
+### 本地架构校验命令
+
+无需安装重型依赖、不调用任何真实云端付费接口，即可运行以下校验：
+
+```bash
+# 1. 后端架构契约与管线冒烟测试（Python 标准库 unittest）
+python3 -m unittest discover -s backend/tests -v
+
+# 2. 后端 Python 语法编译检查
+python3 -m compileall -q backend/src backend/tests
+
+# 3. 平台无关 TypeScript 契约严格类型检查（纯 ES2022，无 DOM 依赖）
+tsc --noEmit -p frontend/tsconfig.json
+```
+
+## 仓库规范与 Agent 指引
+
+所有 AI Agent 及开发人员在本仓库工作前，请先阅读 [AGENTS.md](AGENTS.md)。

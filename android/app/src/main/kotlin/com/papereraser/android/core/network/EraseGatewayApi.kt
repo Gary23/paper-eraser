@@ -1,0 +1,86 @@
+package com.papereraser.android.core.network
+
+import com.papereraser.android.core.model.ApiErrorDto
+import com.papereraser.android.core.model.EraseMode
+import com.papereraser.android.core.model.EraseResponseDto
+import com.papereraser.android.core.model.HealthStatusDto
+import com.papereraser.android.core.model.ImageFormat
+import com.papereraser.android.core.model.PreprocessOptionsDto
+
+/**
+ * Binary upload payload produced by `PreUploadImagePreparer` after client-side
+ * EXIF orientation correction, HEIC->JPEG transcoding, and long-edge downscaling.
+ */
+data class PreparedUploadPayload(
+    val bytes: ByteArray,
+    val format: ImageFormat,
+    val filename: String,
+    val widthPx: Int,
+    val heightPx: Int,
+) {
+    val sizeBytes: Int get() = bytes.size
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is PreparedUploadPayload) return false
+        return bytes.contentEquals(other.bytes) &&
+            format == other.format &&
+            filename == other.filename &&
+            widthPx == other.widthPx &&
+            heightPx == other.heightPx
+    }
+
+    override fun hashCode(): Int {
+        var result = bytes.contentHashCode()
+        result = 31 * result + format.hashCode()
+        result = 31 * result + filename.hashCode()
+        result = 31 * result + widthPx
+        result = 31 * result + heightPx
+        return result
+    }
+}
+
+data class SubmitEraseRequest(
+    val payload: PreparedUploadPayload,
+    /**
+     * Optional client-generated task ID sent on upload so if the Android app is
+     * backgrounded mid-request, it can recover via `GET /api/v1/tasks/{taskId}`.
+     */
+    val clientTaskId: String? = null,
+    /** Phase 1 locks this to `EraseMode.RAW_ERASE`; reserved seam for Phase 2. */
+    val mode: EraseMode = EraseMode.RAW_ERASE,
+    val preprocessOptions: PreprocessOptionsDto = PreprocessOptionsDto(),
+)
+
+sealed interface GatewayResult<out T> {
+    data class Success<T>(val data: T) : GatewayResult<T>
+    data class Failure(
+        val error: ApiErrorDto,
+        val httpStatusCode: Int? = null,
+    ) : GatewayResult<Nothing>
+}
+
+/**
+ * Sole network gateway port for the Android client.
+ *
+ * SECURITY BOUNDARY (AGENTS.md & docs/kb/03-textin-api-and-security.md):
+ *  - Implementations MUST target ONLY the Paper Eraser backend gateway (`/api/v1/*`).
+ *  - Implementations MUST NEVER hold TextIn credentials (`x-ti-app-id`, `x-ti-secret-code`)
+ *    or call `https://api.textin.com/...` directly.
+ *
+ * TODO(phase1-impl): Implement via OkHttp / Retrofit + kotlinx.serialization using
+ * `GatewayEndpointConfig` with 30s~60s read timeout and safe retry on transient errors.
+ */
+interface EraseGatewayApi {
+    /** `GET /api/v1/health` — fetch readiness, active modes, URL prefix & upload constraints. */
+    suspend fun checkHealth(): GatewayResult<HealthStatusDto>
+
+    /** `POST /api/v1/erase` — multipart upload of pre-compressed paper photo. */
+    suspend fun submitErase(request: SubmitEraseRequest): GatewayResult<EraseResponseDto>
+
+    /** `GET /api/v1/tasks/{task_id}` — recover task result after app backgrounding/reconnect. */
+    suspend fun getTaskResult(taskId: String): GatewayResult<EraseResponseDto>
+
+    /** `GET /api/v1/artifacts/{artifact_id}` (or absolute resolved URL) — download image bytes. */
+    suspend fun downloadArtifact(artifactUrl: String): GatewayResult<ByteArray>
+}

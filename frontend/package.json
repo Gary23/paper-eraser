@@ -1,0 +1,13 @@
+{
+  "name": "@paper-eraser/frontend",
+  "version": "0.1.0-arch",
+  "private": true,
+  "description": "Platform-agnostic TypeScript protocol & fixed-portrait Manual Brush Fallback editor contract reference (Phase 1).",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "devDependencies": {
+    "typescript": "^5.3.0"
+  }
+}

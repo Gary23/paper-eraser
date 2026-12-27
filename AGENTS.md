@@ -1,0 +1,50 @@
+# AGENTS.md
+
+本文件规定 AI Coding Agent 在 `paper-eraser` 项目中的工作边界、架构准则与安全红线。
+
+## 1. 当前阶段与范围红线（必读）
+
+* **当前阶段：Phase 1 — 项目架构初始化（擦除方案优先，Android 固定竖屏原生客户端形态）**
+* **严格禁止越界**：
+  * **不要**在本批次实现完整的端到端 App（如完整用户系统、支付、复杂 Android Jetpack Compose 页面、CameraX 实机取景实现、数据库完整业务 CRUD 或 Gradle wrapper 二进制等）；当前只搭建清晰的工程目录、分层边界、核心接口契约、配置模板、架构文档与最小骨架/校验。
+  * **不要**在本批次实现“双模式”（OCR 题干重构 + VLM 排版重渲染）；双模式属于下一批次需求，仅保留清晰的接口扩展位即可。
+* **动手前先读知识库**：修改或新增任何模块前，必须先阅读 `README.md`、`docs/adr/` 与 `docs/kb/` 下的 4 份文档，确保设计与实测结论对齐。
+
+## 2. 已确认的技术选型与痛点对策
+
+* **客户端形态**：正式客户端为 **原生 Android（Kotlin + Jetpack Compose + CameraX + Android Canvas/Skia + MVVM/UDF，固定竖屏 Fixed Portrait）**；`frontend/` 保留为平台无关的 TypeScript 协议与编辑器核心契约参考层（禁止耦合浏览器 DOM）。
+* **擦除服务商**：唯一主用 **合合信息 TextIn (`handwritten_erase`)**。
+* **必须面向实测短板与移动场景做架构预留**：
+  1. TextIn 默认不做纸张切边和自动旋转，且**固定竖屏 App 拍照仍会因横版试卷拍摄或相机传感器产生方向偏差**，因此必须保留 **端侧 EXIF 转正/预压缩（Stage 0）+ 后端独立 Preprocessing（方向校正 / 切边拉平 / 体积归一化，Stage 1）**；
+  2. 极端工整铅笔小字偶有漏擦、框线偶有淡痕，因此输出契约和 Android Canvas/Skia 编辑器架构必须预留 **Manual Brush Fallback（手动擦除 / 原图恢复画笔、双指缩放与单指涂抹仲裁、长按对比）** 能力；
+  3. 外部服务调用必须通过后端服务层封装，严禁任何客户端（Android App 或其他端）直连 TextIn。
+
+## 3. 安全与密钥规范
+
+* 严禁把 `TEXTIN_APP_ID`、`TEXTIN_SECRET_CODE` 或任何真实密钥写入代码、日志、测试夹具、`.env.example`，以及 **Android APK 源码、`AndroidManifest.xml`、资源文件或 `BuildConfig`**。
+* Android 客户端仅允许访问 Paper Eraser 后端代理网关（`/api/v1/*`），严禁在客户端出现直连 `api.textin.com` 的请求或凭据。
+* 本地开发通过 `.env` 注入环境变量，`.gitignore` 必须忽略 `.env`、临时图片产物、运行日志及 Android 构建/签名产物（`*.apk`、`*.aab`、`*.keystore`、`local.properties`）。
+* 禁止在自动化测试中直接请求真实付费云接口；单元测试和集成测试必须使用 Mock/Fake 适配器。
+
+## 4. 代码与文档质量要求
+
+* 保持模块小而聚焦，接口边界使用清晰的类型定义（Python Type Hints / Kotlin 不可变数据类与接口 / 纯 ES2022 TypeScript Interfaces）。
+* 所有架构级决策必须沉淀到 `docs/adr/` 下的架构决策记录（ADR）。
+* 完成后务必运行本地静态检查或骨架测试，确保目录、导入与基础契约可正常通过验证。
+
+## 5. T3 Code 可用模型清单与调度原则
+
+在 T3 Code 环境下执行任务或通过 `delegate_task` 派发子任务前，**必须先从下表登记的可用模型白名单中按任务特性择优选择合适模型**；未列出的其他 Provider/模型不得擅自调用。若目标模型不可用，需如实告知用户。
+
+| Provider (`providerInstanceId`) | 用户指定名称 | 实际调用 `model` ID | 适用场景与定位 |
+| :--- | :--- | :--- | :--- |
+| `antigravity` | `neon` | `gemini-4-neon` | 复杂架构决策、多模块统筹规划、疑难根因定位 |
+| `antigravity` | `hydrogen` | `gemini-4-hydrogen` | 主力任务编排、跨端契约收敛、中大型实现与协调 |
+| `antigravity` | `helium` | `gemini-helium` | 轻量信息检索、文档整理、快速问答与简单修改 |
+| `codex` | `6.3-astra` | `gpt-6.3-astra` | 复杂核心编码（预处理/引擎/手势合成）、深度安全与代码审查 |
+| `codex` | `6.2-sol` | `gpt-6.2-sol` | 常规前后端/Android 功能实现、测试与脚本开发 |
+| `codex` | `6.1-terra` | `gpt-6.1-terra` | 标准模块迭代、常规 Bug 修复与中等重构 |
+| `codex` | `6-luna` | `gpt-6-luna` | 轻量代码补丁、样板代码与简单修复 |
+| `deepseek` | `deepseek-flash` | `["deepseek-official","deepseek-flash"]` | 快速文本/契约核查、轻量脚本与高性价比辅助检查 |
+
+* **执行前选型流程**：每次开始新任务或委派子任务前，先对照上表确定执行模型（例如：代码实现与独立 Review 优先匹配 `codex` 对应档位，架构/编排优先 `antigravity`，轻量快速核查可用 `deepseek-flash` / `helium`），并在执行时显式绑定对应的 `providerInstanceId` 与 `model` ID。

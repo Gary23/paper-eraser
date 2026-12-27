@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "paper-eraser"
+version = "0.1.0-arch"
+description = "Phase 1 architecture skeleton for Paper Eraser (handwriting removal system backed by TextIn)."
+readme = "README.md"
+requires-python = ">=3.11"
+# Phase 1 architecture skeleton intentionally uses Python standard library only
+# so contract & import smoke tests run without heavy external installations.
+dependencies = []
+
+[project.optional-dependencies]
+# Planned dependencies for subsequent implementation phases (NOT required for Phase 1 skeleton):
+api = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.30.0",
+    "pydantic>=2.9.0",
+]
+http = [
+    "httpx>=0.27.0",
+]
+cv = [
+    "opencv-python-headless>=4.10.0",
+    "Pillow>=10.4.0",
+    "numpy>=2.0.0",
+]
+dev = [
+    "ruff>=0.6.0",
+    "mypy>=1.11.0",
+    "pytest>=8.3.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["backend/src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["backend/src", "backend/tests"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+mypy_path = "backend/src"

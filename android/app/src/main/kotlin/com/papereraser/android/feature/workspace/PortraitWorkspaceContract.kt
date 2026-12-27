@@ -1,0 +1,61 @@
+package com.papereraser.android.feature.workspace
+
+import com.papereraser.android.core.config.SafeAreaInsetsDp
+import com.papereraser.android.core.imaging.ExportOutcome
+import com.papereraser.android.core.imaging.FlashMode
+import com.papereraser.android.core.imaging.PaperEdgeGuideFrame
+import com.papereraser.android.core.imaging.RawCapturedImageRef
+import com.papereraser.android.core.model.BrushToolKind
+import com.papereraser.android.core.model.ComparisonMode
+import com.papereraser.android.core.model.ExportTarget
+import com.papereraser.android.core.model.PortraitBottomBarTab
+
+/**
+ * Unidirectional Data Flow (UDF) user & lifecycle intents for the fixed-portrait workspace.
+ */
+sealed interface PortraitWorkspaceIntent {
+    data object InitializeGatewayHealth : PortraitWorkspaceIntent
+    data class UpdateSafeAreaInsets(val insets: SafeAreaInsetsDp) : PortraitWorkspaceIntent
+    data class UpdateCaptureGuide(val frame: PaperEdgeGuideFrame) : PortraitWorkspaceIntent
+    data class ToggleFlashMode(val flashMode: FlashMode) : PortraitWorkspaceIntent
+
+    data class SubmitCapturedImage(val imageRef: RawCapturedImageRef) : PortraitWorkspaceIntent
+    data object RetryLastFailedTask : PortraitWorkspaceIntent
+
+    /** Lifecycle hooks for Android ProcessLifecycleOwner / Activity onPause & onResume. */
+    data object OnAppBackgrounded : PortraitWorkspaceIntent
+    data object OnAppResumed : PortraitWorkspaceIntent
+
+    /** Manual Brush Fallback editing actions (fixed portrait bottom thumb-zone bar). */
+    data class SelectBottomTab(val tab: PortraitBottomBarTab) : PortraitWorkspaceIntent
+    data class SelectBrushTool(val tool: BrushToolKind) : PortraitWorkspaceIntent
+    data class UpdateBrushSizePx(val sizePx: Float) : PortraitWorkspaceIntent
+    data class SetComparisonMode(val mode: ComparisonMode) : PortraitWorkspaceIntent
+    data class SetComparingOriginal(val active: Boolean) : PortraitWorkspaceIntent
+    data object UndoStroke : PortraitWorkspaceIntent
+    data object RedoStroke : PortraitWorkspaceIntent
+    data object ResetAllManualStrokes : PortraitWorkspaceIntent
+
+    data class ExportCleanPaper(val target: ExportTarget) : PortraitWorkspaceIntent
+    data object ReturnToCapture : PortraitWorkspaceIntent
+}
+
+/** One-shot UI side effects emitted by the UDF ViewModel. */
+sealed interface PortraitWorkspaceEffect {
+    data class ShowTransientBanner(val message: String) : PortraitWorkspaceEffect
+    data class ExportCompleted(val outcome: ExportOutcome) : PortraitWorkspaceEffect
+    data object RequestCameraPermission : PortraitWorkspaceEffect
+}
+
+/**
+ * MVVM / UDF state-holder contract for Phase 1 Android client.
+ *
+ * TODO(phase1-impl): Implement as an AndroidX `ViewModel` exposing
+ * `StateFlow<PortraitWorkspaceUiState>` and `SharedFlow<PortraitWorkspaceEffect>`,
+ * coordinating `PreUploadImagePreparer`, `EraseGatewayApi`,
+ * `ManualFallbackCanvasEngine`, `FallbackLayerComposer`, and `PaperExportPort`.
+ */
+interface PortraitWorkspaceStateHolder {
+    val currentState: PortraitWorkspaceUiState
+    fun dispatch(intent: PortraitWorkspaceIntent)
+}
