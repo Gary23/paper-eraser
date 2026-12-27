@@ -91,6 +91,14 @@ class TestApiGateway(unittest.TestCase):
             },
         )
 
+    def test_openapi_declares_multipart_upload_fields_for_swagger_ui(self) -> None:
+        schema = create_app(AppSettings()).openapi()["paths"]["/api/v1/erase"]["post"]
+        multipart = schema["requestBody"]["content"]["multipart/form-data"]["schema"]
+        self.assertIn("file", multipart["required"])
+        self.assertEqual(multipart["properties"]["file"], {"type": "string", "format": "binary"})
+        self.assertIn("manual_rotation_degrees", multipart["properties"])
+        self.assertIn("manual_crop_rect", multipart["properties"])
+
     def test_textin_without_transcoding_advertises_and_accepts_only_jpeg_png(self) -> None:
         settings = AppSettings(
             eraser_provider="textin",

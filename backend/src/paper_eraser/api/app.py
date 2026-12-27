@@ -250,6 +250,36 @@ def _parse_optional_positive_int(raw: Any) -> int | None:
 
 _MANUAL_ROTATIONS = {"0": 0, "90": 90, "180": 180, "270": 270}
 _MAX_CROP_JSON_CHARS = 1024
+_ERASE_OPENAPI_EXTRA: dict[str, Any] = {
+    "requestBody": {
+        "required": True,
+        "content": {
+            "multipart/form-data": {
+                "schema": {
+                    "type": "object",
+                    "required": ["file"],
+                    "properties": {
+                        "file": {"type": "string", "format": "binary"},
+                        "mode": {"type": "string", "default": EraseMode.RAW_ERASE.value},
+                        "task_id": {"type": "string"},
+                        "auto_orient": {"type": "boolean", "default": True},
+                        "auto_crop_dewarp": {"type": "boolean", "default": True},
+                        "normalize_size": {"type": "boolean", "default": True},
+                        "max_long_edge_px": {"type": "integer", "minimum": 1},
+                        "manual_rotation_degrees": {
+                            "type": "integer",
+                            "enum": [0, 90, 180, 270],
+                        },
+                        "manual_crop_rect": {
+                            "type": "string",
+                            "description": 'JSON object, e.g. {"left":0.05,"top":0.02,"right":0.96,"bottom":0.90}',
+                        },
+                    },
+                }
+            }
+        },
+    }
+}
 
 
 def _parse_manual_rotation(raw: object) -> int | None:
@@ -312,7 +342,7 @@ def _build_router(
     def get_health() -> HealthStatusDTO:
         return controller.get_health()
 
-    @router.post(ROUTE_ERASE)
+    @router.post(ROUTE_ERASE, openapi_extra=_ERASE_OPENAPI_EXTRA)
     async def submit_erase(request: Request) -> EraseResponseDTO:
         try:
             form = await request.form(
