@@ -5,11 +5,13 @@ from paper_eraser.config.settings import (
     AppSettings,
     PreprocessSettings,
     TextInSettings,
+    load_dotenv_into_env,
 )
 
 __all__ = [
-    "AppSettings",
     "DEFAULT_TEXTIN_ENDPOINT",
+    "AppSettings",
     "PreprocessSettings",
     "TextInSettings",
+    "load_dotenv_into_env",
 ]

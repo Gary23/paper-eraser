@@ -34,7 +34,7 @@ api (HTTP Gateway 代理边界 & DTO)
   └─> pipeline (处理管线编排 & EraseMode 策略注册表)
         └─> ports (Protocol 接口: ImagePreprocessor / EraserProvider / ArtifactStore)
               └─> domain (纯领域模型、枚举、错误体系，零外部依赖)
-adapters (具体实现桩: OpenCVPreprocessor / TextInEraserProvider / Mock / MemoryStore)
+adapters (适配器: OpenCVPreprocessor / TextInEraserProvider / Mock / MemoryStore)
   └─> 实现 ports，读取 config (类型安全配置 + 密钥脱敏)
 ```
 
@@ -67,12 +67,13 @@ Raw Upload Image
 `TextInEraserProvider` 严格遵循 `docs/kb/03-textin-api-and-security.md`：
 
 * **请求规范**：`POST https://api.textin.com/ai/service/v1/handwritten_erase`，优先采用 `Content-Type: application/octet-stream` 发送预处理后的二进制字节，认证头为 `x-ti-app-id` 与 `x-ti-secret-code`。
-* **响应与追踪**：解析 `code`、`message`、`duration`、`x_request_id`（必须记录用于排障）与 `result.image`（兼容剥离可选 `data:image/...;base64,` 前缀后解码）。
+* **响应与追踪**：解析 `code`、`duration`、`x_request_id` 与 `result.image`，支持 Base64 数据 URI。每次请求记录提供商、清理后的请求 ID、耗时和尝试次数。成功时记录 TextIn 返回的处理耗时，失败时记录本地测量的耗时。错误消息由适配器生成，避免透传上游响应中的敏感信息。
 * **错误分层与重试策略**：
   * `code == 40003`（余额不足）→ `InsufficientBalanceError`（`retryable=False`，快速失败）；
   * 其他 `4xx` 鉴权/参数错误 → `ProviderAuthError` / `ProviderClientError`（`retryable=False`，快速失败）；
-  * 网络超时（默认 45s，推荐 30s~60s）或 `5xx` → `ProviderTransientError`（`retryable=True`，允许有限次退避重试）。
+  * 网络超时或其他 HTTP 传输错误、HTTP `5xx` 与 TextIn `5xxxx` → `ProviderTransientError`（`retryable=True`，允许有限次指数退避重试）。单次请求默认超时 45 秒。
 * **密钥防护**：`TextInSettings.__repr__` 强制对 `app_id` 与 `secret_code` 脱敏为 `***`；API DTO 与异常消息禁止携带密钥。
+* **HTTP 客户端生命周期**：服务启动时可向适配器注入共享客户端。适配器自建的客户端由适配器的 `close()` 关闭，注入的客户端由调用方关闭。
 
 ### 决策 4：输出契约与前端三层 Canvas 模型支持 Manual Brush Fallback
 
@@ -100,19 +101,18 @@ Raw Upload Image
 ## 3. 影响与权衡
 
 ### 正面收益
-* **可离线验证**：Phase 1 架构骨架零重型依赖即可通过 `unittest` 与 `tsc --noEmit` 校验全部契约、错误映射与主链路流转。
+* **可离线验证**：TextIn HTTP 测试使用 `httpx.MockTransport`，通过 `unittest` 与 `tsc --noEmit` 校验错误映射、重试、主链路流转和跨端契约。
 * **解耦清晰**：预处理算法（OpenCV / 端侧模型）与擦除供应商（TextIn / Mock）可独立替换与压测。
 * **用户体验闭环**：把实测短板转化为一等公民的架构契约，避免后期返工重构坐标与图层结构。
 
 ### 已知权衡
-* **临时产物双份存储开销**：为支持局部还原画笔与 Phase 2，需在临时存储中同时保留 `preprocessed` 与 `erased` 产物；后续实现阶段通过 TTL（如 30 分钟自动清理）控制存储成本。
-* **当前阶段仅提供接口与桩实现**：OpenCV 具体视觉算法、TextIn 真实 HTTP 传输及前端完整 UI 组件留待后续实施批次填充（均已通过清晰的 `TODO` 标记定位）。
+* **临时存储开销**：图像产物与任务结果保存在进程内，默认自写入起存活 30 分钟。存储在访问和写入时清理过期项，也提供 `purge_expired()` 供服务主动清理。进程重启后，历史产物与任务结果需要重新生成。
 
 ---
 
 ## 4. Phase 1 明确非目标（Out of Scope）
 
 * 不实现用户认证、计费支付、持久化数据库及完整业务 CRUD；
-* 不实现真实 OpenCV 图像处理逻辑与真实 TextIn 云端网络调用；
+* 不实现真实 OpenCV 图像处理逻辑；
 * 不实现 Phase 2 双模式（VLM 题干提取、LaTeX 渲染、PDF 排版生成）；
 * 不实现完整前端交互页面与样式系统。

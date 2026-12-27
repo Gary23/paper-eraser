@@ -6,7 +6,7 @@ All models are pure Python dataclasses with zero third-party runtime dependencie
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from paper_eraser.domain.enums import BrushToolKind, EraseMode, ImageFormat, TaskStatus
 
@@ -168,4 +168,4 @@ class EraseTaskResult:
     preprocess_duration_ms: int
     provider_duration_ms: int
     total_duration_ms: int
-    created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    created_at: datetime = field(default_factory=lambda: datetime.now(UTC))

@@ -89,14 +89,16 @@ def install_offline_network_guard() -> None:
 
     def guarded_http_connect(self: http.client.HTTPConnection) -> None:
         _guard_host(self.host)
-        if getattr(self, "_tunnel_host", None):
-            _guard_host(self._tunnel_host)
+        tunnel_host = getattr(self, "_tunnel_host", None)
+        if tunnel_host:
+            _guard_host(tunnel_host)
         return original_http_connect(self)
 
     def guarded_https_connect(self: http.client.HTTPSConnection) -> None:
         _guard_host(self.host)
-        if getattr(self, "_tunnel_host", None):
-            _guard_host(self._tunnel_host)
+        tunnel_host = getattr(self, "_tunnel_host", None)
+        if tunnel_host:
+            _guard_host(tunnel_host)
         return original_https_connect(self)
 
     def guarded_opener_open(
@@ -110,11 +112,11 @@ def install_offline_network_guard() -> None:
         _guard_host(parsed.hostname)
         return original_opener_open(self, fullurl, data=data, timeout=timeout)
 
-    socket.socket.connect = guarded_connect  # type: ignore[method-assign]
-    socket.socket.connect_ex = guarded_connect_ex  # type: ignore[method-assign]
-    socket.create_connection = guarded_create_connection
-    socket.getaddrinfo = guarded_getaddrinfo  # type: ignore[assignment]
+    socket.socket.connect = guarded_connect  # type: ignore[method-assign,assignment]
+    socket.socket.connect_ex = guarded_connect_ex  # type: ignore[method-assign,assignment]
+    socket.create_connection = guarded_create_connection  # type: ignore[assignment]
+    socket.getaddrinfo = guarded_getaddrinfo
     http.client.HTTPConnection.connect = guarded_http_connect  # type: ignore[method-assign]
-    http.client.HTTPSConnection.connect = guarded_https_connect  # type: ignore[method-assign]
+    http.client.HTTPSConnection.connect = guarded_https_connect  # type: ignore[method-assign,assignment]
     urllib.request.OpenerDirector.open = guarded_opener_open  # type: ignore[method-assign]
     _INSTALLED = True

@@ -27,8 +27,8 @@ if str(BACKEND_SRC) not in sys.path:
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from network_guard import install_offline_network_guard  # noqa: E402
-from paper_eraser.config import TextInSettings  # noqa: E402
+from network_guard import install_offline_network_guard  # type: ignore[import-not-found]
+from paper_eraser.config import TextInSettings
 
 install_offline_network_guard()
 
@@ -520,6 +520,7 @@ class TestCrossEndContracts(unittest.TestCase):
             re.DOTALL,
         )
         self.assertIsNotNone(kt_default_match)
+        assert kt_default_match is not None
         kt_normalized = sorted(
             item.split(".")[-1].strip().lower()
             for item in kt_default_match[1].split(",")

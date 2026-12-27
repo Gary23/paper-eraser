@@ -8,13 +8,35 @@ if ! command -v tsc >/dev/null 2>&1; then
     exit 1
 fi
 
+if [[ -x .venv/bin/python ]]; then
+    PYTHON_BIN=".venv/bin/python"
+else
+    PYTHON_BIN="python3"
+fi
+
+if [[ -x .venv/bin/ruff ]]; then
+    RUFF_BIN=".venv/bin/ruff"
+elif command -v ruff >/dev/null 2>&1; then
+    RUFF_BIN="ruff"
+else
+    RUFF_BIN=""
+fi
+
+if [[ -x .venv/bin/mypy ]]; then
+    MYPY_BIN=".venv/bin/mypy"
+elif command -v mypy >/dev/null 2>&1; then
+    MYPY_BIN="mypy"
+else
+    MYPY_BIN=""
+fi
+
 if [[ -e .git ]]; then
     echo "[check] Git tracked files"
     git ls-files -z -- \
         ':(glob)**/.env' ':(glob)**/.env.*' ':(exclude,glob)**/.env.example' \
         ':(glob)**/*.apk' ':(glob)**/*.aab' ':(glob)**/*.keystore' \
         ':(glob)**/*.jks' ':(glob)**/local.properties' |
-        python3 -c '
+        "$PYTHON_BIN" -c '
 import os
 import sys
 
@@ -28,27 +50,29 @@ else
 fi
 
 echo "[check] Python syntax"
-python3 -m compileall -q backend/src backend/tests
+"$PYTHON_BIN" -m compileall -q backend/src backend/tests
 
 echo "[check] Backend tests use offline HTTP fixtures"
-python3 backend/tests/test_harness_guardrails.py \
+"$PYTHON_BIN" backend/tests/test_harness_guardrails.py \
     TestSecurityGuardrails.test_backend_tests_do_not_invoke_live_http_clients \
     TestSecurityGuardrails.test_runtime_offline_network_guard_blocks_live_endpoints
 
 echo "[check] Backend unittest"
-python3 -m unittest discover -s backend/tests -v
+"$PYTHON_BIN" -m unittest discover -s backend/tests -v
 
 echo "[check] TypeScript contracts"
 tsc --noEmit -p frontend/tsconfig.json
 
-if command -v ruff >/dev/null 2>&1; then
-    ruff check backend/src backend/tests
+if [[ -n "$RUFF_BIN" ]]; then
+    echo "[check] ruff"
+    "$RUFF_BIN" check backend/src backend/tests
 else
-    echo "[skip] ruff not found on PATH"
+    echo "[skip] ruff not found"
 fi
 
-if command -v mypy >/dev/null 2>&1; then
-    mypy backend/src backend/tests
+if [[ -n "$MYPY_BIN" ]]; then
+    echo "[check] mypy"
+    "$MYPY_BIN" backend/src backend/tests
 else
-    echo "[skip] mypy not found on PATH"
+    echo "[skip] mypy not found"
 fi

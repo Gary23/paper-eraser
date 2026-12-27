@@ -4,7 +4,7 @@ Security boundary (docs/kb/03-textin-api-and-security.md):
   All clients (Android native app and shared contract consumers) MUST call ONLY
   these backend endpoints and NEVER contact TextIn API directly.
 
-Planned HTTP endpoints (to be bound to FastAPI in the implementation batch):
+HTTP endpoints (bound to FastAPI in ``paper_eraser.api.app``):
   - GET  /api/v1/health                  -> service readiness, upload constraints & URL prefix
   - POST /api/v1/erase                   -> upload paper photo, run Phase 1 pipeline
   - GET  /api/v1/tasks/{task_id}         -> recover task result after mobile background resume
@@ -49,12 +49,7 @@ def resolve_artifact_url_prefix(
 
 
 class EraseGatewayController:
-    """Framework-agnostic gateway controller coordinating HTTP requests with ``ErasePipeline``.
-
-    TODO(phase1-impl): Wire this controller into a FastAPI ``APIRouter`` with
-    multipart upload parsing, upload size guardrails, CORS, and error handlers
-    mapping ``PaperEraserError`` -> ``ApiErrorDTO``.
-    """
+    """Framework-agnostic gateway controller coordinating requests with ``ErasePipeline``."""
 
     def __init__(
         self,

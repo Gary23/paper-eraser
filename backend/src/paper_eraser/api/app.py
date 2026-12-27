@@ -1,0 +1,454 @@
+"""FastAPI transport and dependency wiring for the Phase 1 gateway."""
+
+from __future__ import annotations
+
+import logging
+import re
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import replace
+from typing import Any
+
+from fastapi import APIRouter, FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, Response
+from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import UploadFile as StarletteUploadFile
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.formparsers import MultiPartException
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from paper_eraser.adapters.preprocessing.image_probe import probe_image_dimensions
+from paper_eraser.adapters.preprocessing.noop_preprocessor import NoopPreprocessor
+from paper_eraser.adapters.providers import MockEraserProvider, TextInEraserProvider
+from paper_eraser.adapters.storage import InMemoryArtifactStore, InMemoryTaskResultStore
+from paper_eraser.api.routes import (
+    ROUTE_ARTIFACTS,
+    ROUTE_ERASE,
+    ROUTE_HEALTH,
+    ROUTE_TASKS,
+    EraseGatewayController,
+)
+from paper_eraser.api.schemas import ApiErrorDTO, EraseResponseDTO, HealthStatusDTO
+from paper_eraser.config import AppSettings, load_dotenv_into_env
+from paper_eraser.domain.enums import EraseMode, ErrorCode, ImageFormat
+from paper_eraser.domain.errors import (
+    ConfigurationError,
+    InvalidImageError,
+    PaperEraserError,
+    UnsupportedModeError,
+)
+from paper_eraser.domain.models import ClientUploadConstraints, PreprocessOptions
+from paper_eraser.pipeline import ErasePipeline
+from paper_eraser.ports import ArtifactStore, EraserProvider, ImagePreprocessor, TaskResultStore
+
+logger = logging.getLogger(__name__)
+
+_UPLOAD_CHUNK_BYTES = 64 * 1024
+_MULTIPART_OVERHEAD_BYTES = 256 * 1024
+_MAX_MULTIPART_FILES = 1
+_MAX_MULTIPART_FIELDS = 10
+_TASK_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_TRUE_BOOLS = {"1", "true", "yes", "on"}
+_FALSE_BOOLS = {"0", "false", "no", "off"}
+
+_HEIF_BRANDS = {
+    b"heic",
+    b"heix",
+    b"hevc",
+    b"hevx",
+    b"heim",
+    b"heis",
+    b"hevm",
+    b"hevs",
+    b"mif1",
+    b"msf1",
+}
+
+_ERROR_RESPONSES = {
+    ErrorCode.INVALID_IMAGE: (400, "Invalid or unsupported image upload."),
+    ErrorCode.IMAGE_TOO_LARGE: (413, "Image exceeds the upload limit."),
+    ErrorCode.UNSUPPORTED_MODE: (400, "Erase mode is unsupported."),
+    ErrorCode.PREPROCESSING_FAILED: (400, "Image preprocessing failed."),
+    ErrorCode.ARTIFACT_NOT_FOUND: (404, "Artifact not found or expired."),
+    ErrorCode.TASK_NOT_FOUND: (404, "Task not found or expired."),
+    ErrorCode.TASK_ALREADY_EXISTS: (409, "Task ID already exists."),
+    ErrorCode.PROVIDER_AUTH_ERROR: (502, "Erase provider authentication failed."),
+    ErrorCode.PROVIDER_CLIENT_ERROR: (502, "Erase provider rejected the request."),
+    ErrorCode.PROVIDER_RESPONSE_INVALID: (502, "Erase provider response was invalid."),
+    ErrorCode.PROVIDER_INSUFFICIENT_BALANCE: (503, "Erase provider has insufficient balance."),
+    ErrorCode.PROVIDER_TRANSIENT_ERROR: (503, "Erase provider is temporarily unavailable."),
+    ErrorCode.CONFIGURATION_ERROR: (500, "Erase gateway is misconfigured."),
+}
+
+
+class _RequestBodyTooLargeError(Exception):
+    """Internal sentinel raised while streaming an oversized request body."""
+
+
+class _GatewayGuardMiddleware:
+    """Enforce upload body limits before multipart parsing and sanitize unexpected errors."""
+
+    def __init__(self, app: ASGIApp, *, max_body_bytes: int, path: str) -> None:
+        self.app = app
+        self._max_body_bytes = max_body_bytes
+        self._path = path
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        enforce_limit = scope.get("method") == "POST" and scope.get("path") == self._path
+        if enforce_limit:
+            content_length = _parse_content_length(scope.get("headers", []))
+            if content_length is not None and content_length < 0:
+                response = _api_error_response(
+                    400, ErrorCode.INVALID_IMAGE.value, "Invalid Content-Length."
+                )
+                await response(scope, receive, send)
+                return
+            if content_length is not None and content_length > self._max_body_bytes:
+                response = _api_error_response(
+                    413, ErrorCode.IMAGE_TOO_LARGE.value, "Image exceeds the upload limit."
+                )
+                await response(scope, receive, send)
+                return
+
+        received_bytes = 0
+        response_started = False
+
+        async def limited_receive() -> Message:
+            nonlocal received_bytes
+            message = await receive()
+            if enforce_limit and message["type"] == "http.request":
+                received_bytes += len(message.get("body", b""))
+                if received_bytes > self._max_body_bytes:
+                    raise _RequestBodyTooLargeError()
+            return message
+
+        async def tracked_send(message: Message) -> None:
+            nonlocal response_started
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, limited_receive, tracked_send)
+        except _RequestBodyTooLargeError:
+            if not response_started:
+                response = _api_error_response(
+                    413,
+                    ErrorCode.IMAGE_TOO_LARGE.value,
+                    "Image exceeds the upload limit.",
+                )
+                await response(scope, receive, send)
+        except Exception:  # noqa: BLE001 - Sanitize all unexpected errors at the HTTP boundary.
+            logger.error("Unexpected erase gateway error.")
+            if not response_started:
+                response = _api_error_response(
+                    500, "INTERNAL_ERROR", "An unexpected gateway error occurred."
+                )
+                await response(scope, receive, send)
+
+
+def _parse_content_length(headers: list[tuple[bytes, bytes]]) -> int | None:
+    for name, value in headers:
+        if name.lower() == b"content-length":
+            try:
+                return int(value.decode("ascii").strip())
+            except (UnicodeDecodeError, ValueError):
+                return -1
+    return None
+
+
+def _api_error_response(status_code: int, code: str, message: str) -> JSONResponse:
+    return JSONResponse(ApiErrorDTO(code, message, False).to_dict(), status_code=status_code)
+
+
+def _read_upload(file: StarletteUploadFile, limit: int) -> bytes:
+    if file.size is not None and file.size > limit:
+        raise InvalidImageError("Image exceeds the upload limit.", code=ErrorCode.IMAGE_TOO_LARGE)
+    content = bytearray()
+    while chunk := file.file.read(_UPLOAD_CHUNK_BYTES):
+        if len(content) + len(chunk) > limit:
+            raise InvalidImageError(
+                "Image exceeds the upload limit.",
+                code=ErrorCode.IMAGE_TOO_LARGE,
+            )
+        content.extend(chunk)
+    if not content:
+        raise InvalidImageError("Uploaded image is empty.")
+    return bytes(content)
+
+
+def _magic_format(content: bytes) -> ImageFormat | None:
+    if content.startswith(b"\xff\xd8\xff"):
+        return ImageFormat.JPEG
+    if content.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ImageFormat.PNG
+    if content.startswith(b"RIFF") and len(content) >= 12 and content[8:12] == b"WEBP":
+        return ImageFormat.WEBP
+    if content.startswith(b"BM"):
+        return ImageFormat.BMP
+    if len(content) >= 16 and content[4:8] == b"ftyp":
+        box_end = min(int.from_bytes(content[:4], "big"), len(content), 256)
+        brands = {content[8:12]}
+        brands.update(content[i : i + 4] for i in range(16, box_end - 3, 4))
+        if not brands.intersection({b"avif", b"avis"}) and brands.intersection(_HEIF_BRANDS):
+            return ImageFormat.HEIC
+    return None
+
+
+def _detect_and_validate_image(
+    content: bytes,
+    *,
+    accepted_formats: tuple[ImageFormat, ...],
+) -> ImageFormat:
+    image_format = _magic_format(content)
+    if image_format is None or image_format not in accepted_formats:
+        raise InvalidImageError("Unsupported or invalid image signature.")
+    if image_format is not ImageFormat.HEIC and probe_image_dimensions(content, image_format) is None:
+        raise InvalidImageError("Corrupted image header or unreadable image dimensions.")
+    return image_format
+
+
+def _parse_bool_field(raw: Any, *, default: bool) -> bool:
+    if raw is None:
+        return default
+    if not isinstance(raw, str):
+        raise InvalidImageError("Invalid boolean upload field.")
+    normalized = raw.strip().lower()
+    if normalized in _TRUE_BOOLS:
+        return True
+    if normalized in _FALSE_BOOLS:
+        return False
+    raise InvalidImageError("Invalid boolean upload field.")
+
+
+def _parse_optional_positive_int(raw: Any) -> int | None:
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return None
+    if not isinstance(raw, str):
+        raise InvalidImageError("Invalid integer upload field.")
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        raise InvalidImageError("Invalid integer upload field.") from None
+    if value <= 0:
+        raise InvalidImageError("max_long_edge_px must be positive.")
+    return value
+
+
+def _validate_task_id(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise InvalidImageError("Invalid task_id.")
+    task_id = raw.strip()
+    if not task_id:
+        return None
+    if _TASK_ID_RE.fullmatch(task_id) is None:
+        raise InvalidImageError("Invalid task_id format.")
+    return task_id
+
+
+def _build_router(
+    controller: EraseGatewayController,
+    *,
+    options: PreprocessOptions,
+    constraints: ClientUploadConstraints,
+) -> APIRouter:
+    router = APIRouter()
+
+    @router.get(ROUTE_HEALTH)
+    def get_health() -> HealthStatusDTO:
+        return controller.get_health()
+
+    @router.post(ROUTE_ERASE)
+    async def submit_erase(request: Request) -> EraseResponseDTO:
+        try:
+            form = await request.form(
+                max_files=_MAX_MULTIPART_FILES,
+                max_fields=_MAX_MULTIPART_FIELDS,
+            )
+        except MultiPartException:
+            raise InvalidImageError("Invalid multipart upload.") from None
+
+        try:
+            raw_file = form.get("file")
+            if not isinstance(raw_file, StarletteUploadFile):
+                raise InvalidImageError("Missing uploaded file.")
+
+            raw_mode = form.get("mode", EraseMode.RAW_ERASE.value)
+            if not isinstance(raw_mode, str):
+                raise UnsupportedModeError("")
+            try:
+                erase_mode = EraseMode(raw_mode)
+            except ValueError:
+                raise UnsupportedModeError(raw_mode) from None
+
+            task_id = _validate_task_id(form.get("task_id"))
+            auto_orient = _parse_bool_field(form.get("auto_orient"), default=True)
+            auto_crop_dewarp = _parse_bool_field(form.get("auto_crop_dewarp"), default=True)
+            normalize_size = _parse_bool_field(form.get("normalize_size"), default=True)
+            max_long_edge_px = _parse_optional_positive_int(form.get("max_long_edge_px"))
+
+            content = await run_in_threadpool(
+                _read_upload,
+                raw_file,
+                constraints.max_upload_bytes,
+            )
+        finally:
+            await form.close()
+
+        image_format = _detect_and_validate_image(
+            content,
+            accepted_formats=constraints.accepted_input_formats,
+        )
+        return await run_in_threadpool(
+            controller.submit_erase,
+            content=content,
+            image_format=image_format,
+            filename=raw_file.filename,
+            mode=erase_mode,
+            task_id=task_id,
+            preprocess_options=replace(
+                options,
+                auto_orient=auto_orient,
+                auto_crop_dewarp=auto_crop_dewarp,
+                normalize_size=normalize_size,
+                max_long_edge_px=max_long_edge_px or options.max_long_edge_px,
+            ),
+        )
+
+    @router.get(f"{ROUTE_TASKS}/{{task_id}}")
+    def get_task(task_id: str) -> EraseResponseDTO:
+        validated = _validate_task_id(task_id)
+        if validated is None:
+            raise InvalidImageError("Invalid task_id format.")
+        return controller.get_task(validated)
+
+    @router.get(f"{ROUTE_ARTIFACTS}/{{artifact_id}}", response_class=Response)
+    def get_artifact(artifact_id: str) -> Response:
+        image = controller.get_artifact(artifact_id)
+        return Response(
+            content=image.content,
+            media_type=image.image_format.mime_type,
+            headers={"X-Content-Type-Options": "nosniff"},
+        )
+
+    return router
+
+
+def _register_error_handlers(app: FastAPI, settings: AppSettings) -> None:
+    @app.exception_handler(PaperEraserError)
+    async def handle_domain_error(_request: Request, exc: PaperEraserError) -> JSONResponse:
+        status, message = _ERROR_RESPONSES.get(exc.code, (500, "Erase gateway failed."))
+        request_id = exc.provider_request_id
+        if request_id and any(
+            credential and credential in request_id
+            for credential in (settings.textin.app_id, settings.textin.secret_code)
+        ):
+            request_id = None
+        error = ApiErrorDTO(exc.code.value, message, exc.retryable, request_id)
+        return JSONResponse(error.to_dict(), status_code=status)
+
+    @app.exception_handler(RequestValidationError)
+    async def handle_invalid_form(_request: Request, _exc: RequestValidationError) -> JSONResponse:
+        return _api_error_response(400, ErrorCode.INVALID_IMAGE.value, "Invalid upload form.")
+
+    @app.exception_handler(StarletteHTTPException)
+    async def handle_http_exception(_request: Request, exc: StarletteHTTPException) -> JSONResponse:
+        code = ErrorCode.INVALID_IMAGE.value if exc.status_code == 400 else f"HTTP_{exc.status_code}"
+        return _api_error_response(exc.status_code, code, "HTTP request could not be processed.")
+
+
+def _effective_constraints(
+    settings: AppSettings,
+    *,
+    preprocessor: ImagePreprocessor,
+    eraser_provider: EraserProvider,
+) -> ClientUploadConstraints:
+    constraints = settings.preprocess.to_upload_constraints()
+    if eraser_provider.provider_name == "textin" and isinstance(preprocessor, NoopPreprocessor):
+        return replace(
+            constraints,
+            accepted_input_formats=constraints.normalized_output_formats,
+        )
+    return constraints
+
+
+def create_app(
+    settings: AppSettings | None = None,
+    *,
+    preprocessor: ImagePreprocessor | None = None,
+    eraser_provider: EraserProvider | None = None,
+    artifact_store: ArtifactStore | None = None,
+    task_store: TaskResultStore | None = None,
+    load_dotenv: bool = True,
+) -> FastAPI:
+    """Build the gateway and its default adapters with optional dependency injection."""
+    if settings is None:
+        if load_dotenv:
+            load_dotenv_into_env()
+        settings = AppSettings.from_env()
+
+    owned_provider: TextInEraserProvider | None = None
+    if eraser_provider is None:
+        if settings.eraser_provider == "mock":
+            eraser_provider = MockEraserProvider()
+        elif settings.eraser_provider == "textin":
+            owned_provider = eraser_provider = TextInEraserProvider(settings.textin)
+        else:
+            raise ConfigurationError("Unsupported erase provider configuration.")
+
+    if artifact_store is None:
+        artifact_store = InMemoryArtifactStore(ttl_seconds=settings.artifact_ttl_seconds)
+    if task_store is None:
+        task_store = InMemoryTaskResultStore(ttl_seconds=settings.artifact_ttl_seconds)
+    if preprocessor is None:
+        preprocessor = NoopPreprocessor()
+
+    pipeline = ErasePipeline.create_phase1_default(
+        preprocessor=preprocessor,
+        eraser_provider=eraser_provider,
+        artifact_store=artifact_store,
+        task_store=task_store,
+    )
+    constraints = _effective_constraints(
+        settings,
+        preprocessor=preprocessor,
+        eraser_provider=eraser_provider,
+    )
+    controller = EraseGatewayController(
+        pipeline=pipeline,
+        artifact_store=artifact_store,
+        provider_name=eraser_provider.provider_name,
+        public_base_url=settings.public_base_url,
+        upload_constraints=constraints,
+    )
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            if owned_provider is not None:
+                await run_in_threadpool(owned_provider.close)
+
+    app = FastAPI(title="Paper Eraser", lifespan=lifespan)
+    app.include_router(
+        _build_router(
+            controller,
+            options=settings.preprocess.to_options(),
+            constraints=constraints,
+        )
+    )
+    _register_error_handlers(app, settings)
+    app.add_middleware(
+        _GatewayGuardMiddleware,
+        max_body_bytes=constraints.max_upload_bytes + _MULTIPART_OVERHEAD_BYTES,
+        path=ROUTE_ERASE,
+    )
+    return app

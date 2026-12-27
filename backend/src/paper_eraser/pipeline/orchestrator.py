@@ -15,7 +15,7 @@ import time
 import uuid
 
 from paper_eraser.domain.enums import EraseMode, TaskStatus
-from paper_eraser.domain.errors import InvalidImageError, TaskNotFoundError
+from paper_eraser.domain.errors import InvalidImageError, TaskConflictError, TaskNotFoundError
 from paper_eraser.domain.models import (
     EraseTaskRequest,
     EraseTaskResult,
@@ -50,31 +50,48 @@ class RawEraseStrategy:
         if not request.image.content:
             raise InvalidImageError("Uploaded image payload cannot be empty.")
 
+        if request.task_id is not None and self._task_store is not None:
+            try:
+                self._task_store.get_task_result(request.task_id)
+            except TaskNotFoundError:
+                pass
+            else:
+                raise TaskConflictError(request.task_id)
+
         start_ns = time.perf_counter_ns()
         task_id = request.task_id or f"task_{uuid.uuid4().hex[:12]}"
+        saved_artifact_ids: list[str] = []
 
-        # Persist raw upload separately from canonical preprocessed base.
-        original_artifact_id = self._artifact_store.save(
-            request.image,
-            category="original",
-        )
+        try:
+            # Persist raw upload separately from canonical preprocessed base.
+            original_artifact_id = self._artifact_store.save(
+                request.image,
+                category="original",
+            )
+            saved_artifact_ids.append(original_artifact_id)
 
-        # Stage 1: Independent preprocessing (orientation + crop/dewarp + normalization).
-        preprocess_result = self._preprocessor.preprocess(
-            request.image,
-            request.preprocess_options,
-        )
-        preprocessed_artifact_id = self._artifact_store.save(
-            preprocess_result.image,
-            category="preprocessed",
-        )
+            # Stage 1: Independent preprocessing (orientation + crop/dewarp + normalization).
+            preprocess_result = self._preprocessor.preprocess(
+                request.image,
+                request.preprocess_options,
+            )
+            preprocessed_artifact_id = self._artifact_store.save(
+                preprocess_result.image,
+                category="preprocessed",
+            )
+            saved_artifact_ids.append(preprocessed_artifact_id)
 
-        # Stage 2: Handwriting erasure via decoupled EraserProvider (TextIn / Mock).
-        erase_output = self._eraser_provider.erase(preprocess_result.image)
-        erased_artifact_id = self._artifact_store.save(
-            erase_output.image,
-            category="erased",
-        )
+            # Stage 2: Handwriting erasure via decoupled EraserProvider (TextIn / Mock).
+            erase_output = self._eraser_provider.erase(preprocess_result.image)
+            erased_artifact_id = self._artifact_store.save(
+                erase_output.image,
+                category="erased",
+            )
+            saved_artifact_ids.append(erased_artifact_id)
+        except Exception:
+            for artifact_id in saved_artifact_ids:
+                self._artifact_store.delete(artifact_id)
+            raise
 
         # Stage 3: Assemble pixel-aligned Manual Brush Fallback bundle.
         fallback_bundle = ManualFallbackBundle(

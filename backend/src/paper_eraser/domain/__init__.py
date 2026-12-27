@@ -19,6 +19,7 @@ from paper_eraser.domain.errors import (
     ProviderClientError,
     ProviderResponseInvalidError,
     ProviderTransientError,
+    TaskConflictError,
     TaskNotFoundError,
     UnsupportedModeError,
 )
@@ -61,6 +62,7 @@ __all__ = [
     "ProviderEraseOutput",
     "ProviderResponseInvalidError",
     "ProviderTransientError",
+    "TaskConflictError",
     "TaskNotFoundError",
     "TaskStatus",
     "UnsupportedModeError",

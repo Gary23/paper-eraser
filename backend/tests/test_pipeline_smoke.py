@@ -2,23 +2,23 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 import sys
 import unittest
+from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BACKEND_SRC = REPO_ROOT / "backend" / "src"
 if str(BACKEND_SRC) not in sys.path:
     sys.path.insert(0, str(BACKEND_SRC))
 
-from paper_eraser.adapters import (  # noqa: E402
+from paper_eraser.adapters import (
     InMemoryArtifactStore,
     InMemoryTaskResultStore,
     MockEraserProvider,
     NoopPreprocessor,
 )
-from paper_eraser.api import EraseGatewayController  # noqa: E402
-from paper_eraser.domain import (  # noqa: E402
+from paper_eraser.api import EraseGatewayController
+from paper_eraser.domain import (
     BrushToolKind,
     CanonicalCoordinateSpace,
     ClientUploadConstraints,
@@ -34,7 +34,7 @@ from paper_eraser.domain import (  # noqa: E402
     TaskStatus,
     UnsupportedModeError,
 )
-from paper_eraser.pipeline import ErasePipeline  # noqa: E402
+from paper_eraser.pipeline import ErasePipeline
 
 
 class RecordingPreprocessor:

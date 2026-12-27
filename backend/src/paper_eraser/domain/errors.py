@@ -139,3 +139,14 @@ class TaskNotFoundError(PaperEraserError):
             code=ErrorCode.TASK_NOT_FOUND,
             retryable=False,
         )
+
+
+class TaskConflictError(PaperEraserError):
+    """Raised when a client-supplied task_id already exists and has not expired."""
+
+    def __init__(self, task_id: str) -> None:
+        super().__init__(
+            f"Task '{task_id}' already exists.",
+            code=ErrorCode.TASK_ALREADY_EXISTS,
+            retryable=False,
+        )

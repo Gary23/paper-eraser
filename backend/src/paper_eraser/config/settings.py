@@ -8,14 +8,23 @@ Security rules (see AGENTS.md & docs/kb/03-textin-api-and-security.md):
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-import os
+from pathlib import Path
+from urllib.parse import urlparse
+
+from dotenv import load_dotenv
 
 from paper_eraser.domain.errors import ConfigurationError
 from paper_eraser.domain.models import ClientUploadConstraints, PreprocessOptions
 
 DEFAULT_TEXTIN_ENDPOINT = "https://api.textin.com/ai/service/v1/handwritten_erase"
+
+
+def load_dotenv_into_env(env_path: Path | str = ".env", *, override: bool = False) -> bool:
+    """Load literal values from a local .env file into the process environment."""
+    return load_dotenv(dotenv_path=env_path, override=override, interpolate=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,11 +49,24 @@ class TextInSettings:
         )
 
     def validate_for_live_call(self) -> None:
-        """Ensure credentials and timeout bounds are valid before hitting live TextIn."""
+        """Ensure credentials, endpoint trust, and timeout bounds are valid for TextIn."""
         if not self.app_id.strip() or not self.secret_code.strip():
             raise ConfigurationError(
                 "TEXTIN_APP_ID and TEXTIN_SECRET_CODE must be configured via environment "
                 "variables when using the live TextIn provider."
+            )
+        parsed = urlparse(self.endpoint.strip())
+        if (
+            parsed.scheme.lower() != "https"
+            or (parsed.hostname or "").lower() != "api.textin.com"
+            or parsed.username is not None
+            or parsed.password is not None
+            or bool(parsed.query)
+            or bool(parsed.fragment)
+        ):
+            raise ConfigurationError(
+                "TEXTIN_ENDPOINT must be a clean https://api.textin.com URL without "
+                "embedded credentials or query parameters."
             )
         if self.timeout_seconds <= 0:
             raise ConfigurationError("TEXTIN_TIMEOUT_SECONDS must be positive.")
@@ -99,11 +121,7 @@ class AppSettings:
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> AppSettings:
-        """Load settings from an environment mapping (defaults to ``os.environ``).
-
-        TODO(phase1.5): Optionally integrate python-dotenv in CLI/server bootstrap
-        without polluting domain/config unit tests.
-        """
+        """Load settings from an environment mapping (defaults to ``os.environ``)."""
         source = os.environ if env is None else env
         provider = source.get("ERASER_PROVIDER", "mock").strip().lower()
         if provider not in {"mock", "textin"}:

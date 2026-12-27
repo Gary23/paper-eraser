@@ -4,10 +4,13 @@
 
 ## 1. 当前阶段与范围红线（必读）
 
-* **当前阶段：Phase 1 — 项目架构初始化（擦除方案优先，Android 固定竖屏原生客户端形态）**
+* **当前阶段：Phase 1 实施批次（后端 FastAPI 网关与 TextIn 代理优先，Android 固定竖屏原生客户端形态）**
+* **本批次明确允许**：
+  * 实现 `backend/` 下的 FastAPI HTTP 网关、`TextInEraserProvider` 的 `httpx` 传输层、带 TTL 的临时产物/任务存储（Artifact/Task storage）、`.venv` 依赖安装（`fastapi`、`uvicorn`、`httpx`、`python-multipart`、`ruff`、`mypy`、`pytest`），以及后端离线集成测试。
 * **严格禁止越界**：
-  * **不要**在本批次实现完整的端到端 App（如完整用户系统、支付、复杂 Android Jetpack Compose 页面、CameraX 实机取景实现、数据库完整业务 CRUD 或 Gradle wrapper 二进制等）；当前只搭建清晰的工程目录、分层边界、核心接口契约、配置模板、架构文档与最小骨架/校验。
-  * **不要**在本批次实现“双模式”（OCR 题干重构 + VLM 排版重渲染）；双模式属于下一批次需求，仅保留清晰的接口扩展位即可。
+  * **不要**在本批次实现“双模式”（Phase 2：`reconstruct` / OCR 题干重构 + VLM 排版重渲染）；双模式属于下一批次需求，仅保留清晰的接口扩展位即可。
+  * **不要**在本批次实现持久化用户/支付数据库 CRUD（如完整用户系统、支付、订单与数据库业务表）。
+  * **不要**在本批次实现完整的 Android Jetpack Compose UI、CameraX 实机取景页面或 Gradle 构建产物/wrapper 二进制。
 * **动手前先读知识库**：修改或新增任何模块前，必须先阅读 `README.md`、`docs/adr/` 与 `docs/kb/` 下的 4 份文档，确保设计与实测结论对齐。
 
 ## 2. 已确认的技术选型与痛点对策

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from paper_eraser.adapters.preprocessing.image_probe import probe_image_dimensions
 from paper_eraser.domain.models import (
     CanonicalCoordinateSpace,
     ImagePayload,
@@ -13,7 +14,8 @@ from paper_eraser.domain.models import (
 class NoopPreprocessor:
     """Zero-dependency stub implementing ``ImagePreprocessor`` without mutating bytes.
 
-    Intended strictly for architecture smoke tests and local wiring checks.
+    Probes actual raster dimensions from image headers when available and falls
+    back to nominal dimensions only for synthetic non-image unit fixtures.
     """
 
     @property
@@ -25,8 +27,24 @@ class NoopPreprocessor:
         image: ImagePayload,
         options: PreprocessOptions,
     ) -> PreprocessResult:
-        width = image.width or 1000
-        height = image.height or 1400
+        probed = (
+            probe_image_dimensions(image.content, image.image_format)
+            if image.width is None or image.height is None
+            else None
+        )
+        width = image.width or (probed[0] if probed is not None else 1000)
+        height = image.height or (probed[1] if probed is not None else 1400)
+        resolved_image = (
+            image
+            if image.width == width and image.height == height
+            else ImagePayload(
+                content=image.content,
+                image_format=image.image_format,
+                width=width,
+                height=height,
+                filename=image.filename,
+            )
+        )
         coordinate_space = CanonicalCoordinateSpace(
             width=width,
             height=height,
@@ -36,7 +54,7 @@ class NoopPreprocessor:
             scale_factor=1.0,
         )
         return PreprocessResult(
-            image=image,
+            image=resolved_image,
             coordinate_space=coordinate_space,
             duration_ms=0,
         )

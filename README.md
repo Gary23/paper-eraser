@@ -2,10 +2,10 @@
 
 面向拍照试卷/练习册场景的**手写笔迹擦除应用**，旨在自动去除铅笔、中性笔、红笔批改及背页透印，完整保留印刷体题目、公式与彩色插图，还原可二次练习或打印的洁净空白试卷。
 
-## 当前批次范围（Phase 1：架构初始化）
+## 当前批次范围（Phase 1）
 
 * **核心引擎**：基于前期 8 张真实小学练习册照片的横向对比实测（TextIn vs 百度智能云 V2 vs 有道智云），选定 **合合信息 TextIn (`handwritten_erase`)** 作为核心擦除引擎。
-* **本批次交付目标**：**仅完成项目架构初始化与骨架搭建**（目录规范、分层接口契约、配置规范、ADR 架构文档与基础校验），**暂不实现完整 App 业务逻辑与 UI**。
+* **后端能力**：FastAPI 网关、TextIn 与 Mock 擦除适配器、带 TTL 的进程内图像产物和任务结果存储，以及本地 `.env` 加载。
 * **暂缓范围**：双模式（“题干重构 + 原版配图”）留待下一批次考虑，当前仅在架构接口层保留扩展位。
 
 ## 知识库导航
@@ -49,7 +49,7 @@ paper-eraser/
 ├── README.md                         # 项目总览、架构与知识库导航
 ├── .env.example                      # 环境变量模板（含 PUBLIC_BASE_URL，密钥项仅留空占位）
 ├── .gitignore                        # 忽略 .env、临时产物、运行日志、Android 构建产物与缓存
-├── pyproject.toml                    # 后端工程配置与后续阶段可选依赖规划
+├── pyproject.toml                    # 后端工程配置与依赖
 ├── docs/
 │   ├── adr/
 │   │   ├── 001-phase1-erase-architecture.md          # Phase 1 核心管线与六边形架构决策
@@ -72,9 +72,9 @@ paper-eraser/
 │   │   ├── config/                   # 类型安全配置加载（含 PUBLIC_BASE_URL）与密钥脱敏
 │   │   ├── ports/                    # 核心端口 Protocol（Preprocessor / EraserProvider / ArtifactStore / TaskResultStore）
 │   │   ├── pipeline/                 # 管线编排（RawEraseStrategy）、模式策略注册表与任务结果查询
-│   │   ├── adapters/                 # 适配器骨架桩（OpenCV / Noop / TextIn / Mock / InMemoryStore）
-│   │   └── api/                      # 后端代理网关 DTO 契约与路由控制器骨架（含 GET /api/v1/tasks/{task_id}）
-│   └── tests/                        # Python 标准库 unittest 架构契约与冒烟测试
+│   │   ├── adapters/                 # 预处理、擦除和临时存储适配器
+│   │   └── api/                      # FastAPI 网关、路由控制器和响应 DTO
+│   └── tests/                        # 离线网关集成、架构契约与管线冒烟测试
 └── frontend/                         # 平台无关 TypeScript 协议与固定竖屏编辑器契约参考层（零 DOM 依赖）
     ├── package.json                  # 工程配置与 typecheck 脚本
     ├── tsconfig.json                 # 纯 ES2022 严格 TypeScript 编译检查配置（无 DOM lib）
@@ -85,9 +85,23 @@ paper-eraser/
         └── state/                    # 固定竖屏工作区状态机契约（含切后台恢复与安全区状态）
 ```
 
+### 本地运行网关
+
+在仓库根目录使用 Python 3.11+ 安装依赖并启动网关。
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -e '.[api,dev]'
+.venv/bin/uvicorn paper_eraser.api.app:create_app --factory
+```
+
+接口文档位于 `http://127.0.0.1:8000/docs`。`GET /api/v1/health` 返回上传限制和产物 URL 前缀。`POST /api/v1/erase` 使用 multipart `file` 字段上传图片，返回任务和产物 ID。可用 `GET /api/v1/tasks/{task_id}` 恢复已完成任务，并通过 `GET /api/v1/artifacts/{artifact_id}` 下载图片。
+
+本地默认使用 Mock。网关的默认预处理会原样传递图片。使用 TextIn 时，在本地 `.env` 选择 `ERASER_PROVIDER=textin` 并配置凭据，上传前将图片转为 JPEG 或 PNG。`PUBLIC_BASE_URL` 可配置为客户端可访问的网关地址。
+
 ### 本地架构校验命令
 
-在仓库根目录运行统一校验。需要 Python 3.11+ 和 PATH 中的 `tsc`，已安装的 `ruff` 和 `mypy` 也会运行。校验全程离线。
+安装上述依赖后运行统一校验。需要 PATH 中的 `tsc`，校验全程离线。
 
 ```bash
 ./scripts/verify.sh
@@ -96,8 +110,8 @@ paper-eraser/
 也可单独运行以下校验。
 
 ```bash
-# 1. 后端架构契约与管线冒烟测试（Python 标准库 unittest）
-python3 -m unittest discover -s backend/tests -v
+# 1. 后端离线集成、架构契约与管线冒烟测试
+.venv/bin/python -m unittest discover -s backend/tests -v
 
 # 2. 后端 Python 语法编译检查
 python3 -m compileall -q backend/src backend/tests
