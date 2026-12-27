@@ -91,13 +91,24 @@ paper-eraser/
 
 ```bash
 python3 -m venv .venv
-.venv/bin/python -m pip install -e '.[api,dev]'
+.venv/bin/python -m pip install -e '.[api,cv,dev]'
 .venv/bin/uvicorn paper_eraser.api.app:create_app --factory
 ```
 
 接口文档位于 `http://127.0.0.1:8000/docs`。`GET /api/v1/health` 返回上传限制和产物 URL 前缀。`POST /api/v1/erase` 使用 multipart `file` 字段上传图片，返回任务和产物 ID。可用 `GET /api/v1/tasks/{task_id}` 恢复已完成任务，并通过 `GET /api/v1/artifacts/{artifact_id}` 下载图片。
 
-本地默认使用 Mock。网关的默认预处理会原样传递图片。使用 TextIn 时，在本地 `.env` 选择 `ERASER_PROVIDER=textin` 并配置凭据，上传前将图片转为 JPEG 或 PNG。`PUBLIC_BASE_URL` 可配置为客户端可访问的网关地址。
+网关默认用 OpenCV 和 Pillow 处理 JPEG、PNG、WEBP、BMP、HEIC 图片，输入上限为 4000 万像素。默认按 EXIF 和文字行方向转正，检测到清晰纸张轮廓时切边并校正透视，再按长边和体积限制输出 JPEG。可通过表单字段 `auto_orient`、`auto_crop_dewarp`、`normalize_size` 和 `max_long_edge_px` 调整处理方式。关闭尺寸归一化后仍会转码并检查体积上限。
+
+本地默认使用 Mock。使用 TextIn 时，在本地 `.env` 选择 `ERASER_PROVIDER=textin` 并配置凭据。`PUBLIC_BASE_URL` 可配置为客户端可访问的网关地址。
+
+### 离线预处理对比报告
+
+运行以下命令生成 HTML，用浏览器打开即可对比原图、检测到的纸张四角和预处理输出。
+
+```bash
+.venv/bin/python scripts/preview_preprocess.py --synthetic
+.venv/bin/python scripts/preview_preprocess.py --input-dir /path/to/photos --output tmp/photos-report.html
+```
 
 ### 本地架构校验命令
 

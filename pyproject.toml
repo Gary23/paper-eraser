@@ -25,6 +25,7 @@ cv = [
     "opencv-python-headless>=4.10.0",
     "Pillow>=10.4.0",
     "numpy>=2.0.0",
+    "pillow-heif>=0.18.0",
 ]
 dev = [
     "ruff>=0.6.0",

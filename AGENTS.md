@@ -6,7 +6,7 @@
 
 * **当前阶段：Phase 1 实施批次（后端 FastAPI 网关与 TextIn 代理优先，Android 固定竖屏原生客户端形态）**
 * **本批次明确允许**：
-  * 实现 `backend/` 下的 FastAPI HTTP 网关、`TextInEraserProvider` 的 `httpx` 传输层、带 TTL 的临时产物/任务存储（Artifact/Task storage）、`.venv` 依赖安装（`fastapi`、`uvicorn`、`httpx`、`python-multipart`、`ruff`、`mypy`、`pytest`），以及后端离线集成测试。
+  * 实现 `backend/` 下的 FastAPI HTTP 网关、`TextInEraserProvider` 的 `httpx` 传输层、带 TTL 的临时产物/任务存储（Artifact/Task storage）、`OpenCVPreprocessor`（方向校正、纸张轮廓裁剪与透视拉平、格式/尺寸归一化、HEIC 转码）、离线视觉预处理对比测试夹具（offline visual preprocessing comparison harness）、`.venv` 依赖安装（`fastapi`、`uvicorn`、`httpx`、`python-multipart`、`opencv-python-headless`、`Pillow`、`numpy`、`pillow-heif`、`ruff`、`mypy`、`pytest`），以及后端离线集成测试。
 * **严格禁止越界**：
   * **不要**在本批次实现“双模式”（Phase 2：`reconstruct` / OCR 题干重构 + VLM 排版重渲染）；双模式属于下一批次需求，仅保留清晰的接口扩展位即可。
   * **不要**在本批次实现持久化用户/支付数据库 CRUD（如完整用户系统、支付、订单与数据库业务表）。

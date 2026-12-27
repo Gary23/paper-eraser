@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import logging
 import re
 from collections.abc import AsyncIterator
@@ -9,6 +10,7 @@ from contextlib import asynccontextmanager
 from dataclasses import replace
 from typing import Any
 
+import anyio
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
@@ -18,8 +20,8 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.formparsers import MultiPartException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from paper_eraser.adapters.preprocessing import NoopPreprocessor
 from paper_eraser.adapters.preprocessing.image_probe import probe_image_dimensions
-from paper_eraser.adapters.preprocessing.noop_preprocessor import NoopPreprocessor
 from paper_eraser.adapters.providers import MockEraserProvider, TextInEraserProvider
 from paper_eraser.adapters.storage import InMemoryArtifactStore, InMemoryTaskResultStore
 from paper_eraser.api.routes import (
@@ -48,6 +50,7 @@ _UPLOAD_CHUNK_BYTES = 64 * 1024
 _MULTIPART_OVERHEAD_BYTES = 256 * 1024
 _MAX_MULTIPART_FILES = 1
 _MAX_MULTIPART_FIELDS = 10
+_DEFAULT_PREPROCESS_CONCURRENCY = 2
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _TRUE_BOOLS = {"1", "true", "yes", "on"}
 _FALSE_BOOLS = {"0", "false", "no", "off"}
@@ -258,6 +261,7 @@ def _build_router(
     *,
     options: PreprocessOptions,
     constraints: ClientUploadConstraints,
+    preprocess_limiter: anyio.CapacityLimiter,
 ) -> APIRouter:
     router = APIRouter()
 
@@ -306,7 +310,7 @@ def _build_router(
             content,
             accepted_formats=constraints.accepted_input_formats,
         )
-        return await run_in_threadpool(
+        call = functools.partial(
             controller.submit_erase,
             content=content,
             image_format=image_format,
@@ -321,6 +325,7 @@ def _build_router(
                 max_long_edge_px=max_long_edge_px or options.max_long_edge_px,
             ),
         )
+        return await anyio.to_thread.run_sync(call, limiter=preprocess_limiter)
 
     @router.get(f"{ROUTE_TASKS}/{{task_id}}")
     def get_task(task_id: str) -> EraseResponseDTO:
@@ -387,8 +392,11 @@ def create_app(
     artifact_store: ArtifactStore | None = None,
     task_store: TaskResultStore | None = None,
     load_dotenv: bool = True,
+    preprocess_concurrency: int = _DEFAULT_PREPROCESS_CONCURRENCY,
 ) -> FastAPI:
     """Build the gateway and its default adapters with optional dependency injection."""
+    if preprocess_concurrency <= 0:
+        raise ConfigurationError("preprocess_concurrency must be positive.")
     if settings is None:
         if load_dotenv:
             load_dotenv_into_env()
@@ -408,7 +416,15 @@ def create_app(
     if task_store is None:
         task_store = InMemoryTaskResultStore(ttl_seconds=settings.artifact_ttl_seconds)
     if preprocessor is None:
-        preprocessor = NoopPreprocessor()
+        try:
+            from paper_eraser.adapters.preprocessing.opencv_preprocessor import (
+                OpenCVPreprocessor,
+            )
+        except ImportError as exc:
+            raise ConfigurationError(
+                "OpenCVPreprocessor requires optional 'cv' dependencies."
+            ) from exc
+        preprocessor = OpenCVPreprocessor()
 
     pipeline = ErasePipeline.create_phase1_default(
         preprocessor=preprocessor,
@@ -428,6 +444,7 @@ def create_app(
         public_base_url=settings.public_base_url,
         upload_constraints=constraints,
     )
+    preprocess_limiter = anyio.CapacityLimiter(preprocess_concurrency)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -443,6 +460,7 @@ def create_app(
             controller,
             options=settings.preprocess.to_options(),
             constraints=constraints,
+            preprocess_limiter=preprocess_limiter,
         )
     )
     _register_error_handlers(app, settings)

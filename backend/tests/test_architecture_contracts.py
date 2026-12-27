@@ -44,7 +44,6 @@ from paper_eraser.domain import (
     ImagePayload,
     InsufficientBalanceError,
     InvalidImageError,
-    PreprocessOptions,
     ProviderAuthError,
     ProviderClientError,
     ProviderResponseInvalidError,
@@ -257,11 +256,6 @@ class TestTextInAdapterContracts(unittest.TestCase):
     def test_parse_response_rejects_malformed_body(self) -> None:
         with self.assertRaises(ProviderResponseInvalidError):
             self.provider.parse_response_payload({"code": 200, "result": {}})
-
-    def test_skeleton_stubs_raise_not_implemented_offline(self) -> None:
-        sample = ImagePayload(content=b"bytes", image_format=ImageFormat.JPEG)
-        with self.assertRaises(NotImplementedError):
-            OpenCVPreprocessor().preprocess(sample, PreprocessOptions())
 
 
 class TestTextInHTTPTransport(unittest.TestCase):

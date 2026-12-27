@@ -1,6 +1,10 @@
-"""Adapters package public exports."""
+"""Adapters package public exports with lazy optional CV loading."""
 
-from paper_eraser.adapters.preprocessing import NoopPreprocessor, OpenCVPreprocessor
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
+from paper_eraser.adapters.preprocessing.noop_preprocessor import NoopPreprocessor
 from paper_eraser.adapters.providers import (
     MockEraserProvider,
     TextInEraserProvider,
@@ -11,6 +15,9 @@ from paper_eraser.adapters.storage import (
     InMemoryTaskResultStore,
 )
 
+if TYPE_CHECKING:
+    from paper_eraser.adapters.preprocessing.opencv_preprocessor import OpenCVPreprocessor
+
 __all__ = [
     "InMemoryArtifactStore",
     "InMemoryTaskResultStore",
@@ -20,3 +27,11 @@ __all__ = [
     "TextInEraserProvider",
     "decode_textin_image_base64",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    if name == "OpenCVPreprocessor":
+        from paper_eraser.adapters.preprocessing.opencv_preprocessor import OpenCVPreprocessor
+
+        return OpenCVPreprocessor
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

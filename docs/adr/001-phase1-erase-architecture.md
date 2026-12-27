@@ -60,6 +60,7 @@ Raw Upload Image
         同时保留 preprocessed 与 erased 产物引用，供前端画笔微调与 Phase 2 复用
 ```
 
+* **默认预处理器**：`OpenCVPreprocessor` 使用 Pillow 与 pillow-heif 解码，限制输入为 4000 万像素。EXIF 转正后，仅当横幅图像中的纵向文字行明显占优时再顺时针旋转 90°。文字行方向无法区分正置与倒置。OpenCV 在缩略图上检测与桌面对比明显的纸张外轮廓，轮廓不确定时保留全幅。领域模型的 `crop_quad` 记录转正后、缩放前的左上、右上、右下、左下四个角，`scale_factor` 表示最终长边相对透视校正后长边的比例。
 * **关键设计洞见**：前端「局部还原画笔」必须采样自 **`preprocessed`（已转正切边的原图）**，而不是未裁切的歪斜原始拍摄图。只有这样，擦除层与还原源层才能在 `CanonicalCoordinateSpace` 下实现 1:1 像素对齐，同时也天然满足 Phase 2（`04-roadmap-phase2-dual-mode.md`）对原图、擦除图与版面检测坐标一致的要求。
 
 ### 决策 3：TextIn 适配器契约、容错策略与密钥防护
@@ -113,6 +114,5 @@ Raw Upload Image
 ## 4. Phase 1 明确非目标（Out of Scope）
 
 * 不实现用户认证、计费支付、持久化数据库及完整业务 CRUD；
-* 不实现真实 OpenCV 图像处理逻辑；
 * 不实现 Phase 2 双模式（VLM 题干提取、LaTeX 渲染、PDF 排版生成）；
 * 不实现完整前端交互页面与样式系统。

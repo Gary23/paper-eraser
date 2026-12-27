@@ -4,17 +4,22 @@ from __future__ import annotations
 
 import base64
 import os
-import struct
 import unittest
 from collections.abc import Iterator
+from io import BytesIO
 from unittest.mock import Mock, patch
 
 import httpx
+import pillow_heif
 from fastapi.testclient import TestClient
+from PIL import Image
+
+pillow_heif.register_heif_opener()
 
 from paper_eraser.adapters import InMemoryArtifactStore, NoopPreprocessor, TextInEraserProvider
 from paper_eraser.api import create_app
 from paper_eraser.config import AppSettings, PreprocessSettings, TextInSettings
+from paper_eraser.domain.errors import ConfigurationError
 from paper_eraser.domain.models import ImagePayload, PreprocessOptions, PreprocessResult
 
 if __package__:
@@ -25,38 +30,17 @@ else:
 install_offline_network_guard()
 
 
-def _make_jpeg(width: int = 320, height: int = 240, *, extra: bytes = b"") -> bytes:
-    sof0 = b"\xff\xc0\x00\x0b\x08" + struct.pack(">HH", height, width) + b"\x01\x01\x11\x00"
-    return b"\xff\xd8" + sof0 + extra + b"\xff\xd9"
+def _make_image(fmt: str, width: int, height: int, color: str = "white") -> bytes:
+    stream = BytesIO()
+    Image.new("RGB", (width, height), color).save(stream, fmt)
+    return stream.getvalue()
 
 
-def _make_png(width: int = 160, height: int = 120) -> bytes:
-    ihdr = b"\x00\x00\x00\rIHDR" + struct.pack(">II", width, height) + b"\x08\x02\x00\x00\x00"
-    return b"\x89PNG\r\n\x1a\n" + ihdr + b"\x00\x00\x00\x00"
-
-
-def _make_webp(width: int = 64, height: int = 48) -> bytes:
-    return (
-        b"RIFF\x18\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x00\x00\x00\x00"
-        + (width - 1).to_bytes(3, "little")
-        + (height - 1).to_bytes(3, "little")
-    )
-
-
-def _make_bmp(width: int = 32, height: int = 24) -> bytes:
-    return (
-        b"BM\x26\x00\x00\x00\x00\x00\x00\x00\x26\x00\x00\x00\x28\x00\x00\x00"
-        + struct.pack("<ii", width, height)
-        + b"\x01\x00\x18\x00"
-        + b"\x00" * 8
-    )
-
-
-JPEG = _make_jpeg(320, 240)
-PNG = _make_png(160, 120)
-HEIC = b"\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00mif1heic"
-WEBP = _make_webp(64, 48)
-BMP = _make_bmp(32, 24)
+JPEG = _make_image("JPEG", 320, 240)
+PNG = _make_image("PNG", 160, 120)
+HEIC = _make_image("HEIF", 320, 240)
+WEBP = _make_image("WEBP", 64, 48)
+BMP = _make_image("BMP", 32, 24)
 JPEG_UPLOAD = {"file": ("paper.jpg", JPEG, "image/jpeg")}
 
 
@@ -118,7 +102,9 @@ class TestApiGateway(unittest.TestCase):
             transport=httpx.MockTransport(lambda _req: httpx.Response(500)),
         )
         self.addCleanup(provider.close)
-        app = create_app(settings, eraser_provider=provider, artifact_store=store)
+        app = create_app(
+            settings, preprocessor=NoopPreprocessor(), eraser_provider=provider, artifact_store=store
+        )
         with TestClient(app) as client:
             health = client.get("/api/v1/health")
             self.assertEqual(
@@ -164,11 +150,11 @@ class TestApiGateway(unittest.TestCase):
         cases = (
             ("paper.JPG", JPEG, "application/octet-stream", "image/jpeg", (320, 240)),
             ("paper.jpg", PNG, "image/jpeg", "image/png", (160, 120)),
-            ("paper", HEIC, "application/octet-stream", "image/heic", (1000, 1400)),
+            ("paper", HEIC, "application/octet-stream", "image/heic", (320, 240)),
             ("paper", WEBP, "application/octet-stream", "image/webp", (64, 48)),
             ("paper", BMP, "application/octet-stream", "image/bmp", (32, 24)),
-            ("paper.heif", HEIC, "application/octet-stream", "image/heic", (1000, 1400)),
-            ("paper", HEIC, "image/heif", "image/heic", (1000, 1400)),
+            ("paper.heif", HEIC, "application/octet-stream", "image/heic", (320, 240)),
+            ("paper", HEIC, "image/heif", "image/heic", (320, 240)),
         )
         with TestClient(create_app(AppSettings())) as client:
             for index, (name, payload, declared_type, expected_type, dims) in enumerate(cases):
@@ -199,15 +185,41 @@ class TestApiGateway(unittest.TestCase):
                     self.assertEqual(
                         fallback["supported_tools"], ["manual_erase", "restore_original"]
                     )
-                    for url in (
-                        f"/api/v1/artifacts/{task['original_artifact_id']}",
-                        fallback["restore_source_image_url"],
-                        fallback["erased_image_url"],
-                    ):
-                        artifact = client.get(url)
+                    original = client.get(f"/api/v1/artifacts/{task['original_artifact_id']}")
+                    self.assertEqual(original.status_code, 200)
+                    self.assertEqual(original.headers["content-type"], expected_type)
+                    self.assertEqual(original.content, payload)
+                    restore = client.get(fallback["restore_source_image_url"])
+                    erased = client.get(fallback["erased_image_url"])
+                    for artifact in (restore, erased):
                         self.assertEqual(artifact.status_code, 200)
-                        self.assertEqual(artifact.headers["content-type"], expected_type)
-                        self.assertEqual(artifact.content, payload)
+                        self.assertEqual(artifact.headers["content-type"], "image/jpeg")
+                        with Image.open(BytesIO(artifact.content)) as decoded:
+                            decoded.load()
+                            self.assertEqual(decoded.format, "JPEG")
+                            self.assertEqual(decoded.size, dims)
+                    self.assertEqual(restore.content, erased.content)
+
+    def test_default_preprocessor_reports_oriented_scaled_artifact_dimensions(self) -> None:
+        stream = BytesIO()
+        exif = Image.Exif()
+        exif[274] = 6
+        Image.new("RGB", (320, 240), "white").save(stream, "JPEG", exif=exif)
+        with TestClient(create_app(AppSettings())) as client:
+            response = client.post(
+                "/api/v1/erase",
+                files={"file": ("side.jpg", stream.getvalue(), "image/jpeg")},
+                data={"max_long_edge_px": "160"},
+            )
+            self.assertEqual(response.status_code, 200)
+            fallback = response.json()["fallback"]
+            space = fallback["coordinate_space"]
+            self.assertEqual(space["rotation_applied_degrees"], 90)
+            self.assertEqual(space["scale_factor"], 0.5)
+            self.assertEqual((space["width"], space["height"]), (120, 160))
+            for key in ("restore_source_image_url", "erased_image_url"):
+                with Image.open(BytesIO(client.get(fallback[key]).content)) as decoded:
+                    self.assertEqual(decoded.size, (120, 160))
 
     def test_form_overrides_use_configured_preprocess_defaults(self) -> None:
         spy = RecordingPreprocessor()
@@ -246,6 +258,8 @@ class TestApiGateway(unittest.TestCase):
         with TestClient(create_app(AppSettings())) as client:
             bad_cases = (
                 ("paper.jpg", b"", "image/jpeg"),
+                ("truncated.png", PNG[:40], "image/png"),
+                ("truncated.heic", HEIC[:32], "image/heic"),
                 ("paper.gif", b"GIF89a", "image/gif"),
                 ("spoof.jpg", b"plain text masquerading as jpeg", "image/jpeg"),
                 ("broken.jpg", b"\xff\xd8\xff\xe0no-sof-dimensions\xff\xd9", "image/jpeg"),
@@ -259,7 +273,7 @@ class TestApiGateway(unittest.TestCase):
         settings = AppSettings(preprocess=PreprocessSettings(max_payload_mb=1))
         with TestClient(create_app(settings)) as client:
             limit = client.get("/api/v1/health").json()["upload_constraints"]["max_upload_bytes"]
-            payload = _make_jpeg(320, 240, extra=b"\x00" * (limit - len(JPEG)))
+            payload = JPEG.ljust(limit, b"\x00")
             exact = client.post(
                 "/api/v1/erase", files={"file": ("paper.jpg", payload, "image/jpeg")}
             )
@@ -312,7 +326,7 @@ class TestApiGateway(unittest.TestCase):
     def test_duplicate_task_id_returns_409_without_overwriting_or_reprocessing(self) -> None:
         calls = 0
         settings = TextInSettings(app_id="offline-app", secret_code="offline-secret")
-        erased = _make_jpeg(320, 240, extra=b"erased")
+        erased = _make_image("JPEG", 320, 240, "gray")
         encoded = base64.b64encode(erased).decode("ascii")
 
         def respond(_request: httpx.Request) -> httpx.Response:
@@ -354,8 +368,10 @@ class TestApiGateway(unittest.TestCase):
 
     def test_textin_upload_parsing_and_artifact_retrieval(self) -> None:
         settings = TextInSettings(app_id="offline-app", secret_code="offline-secret")
-        erased = _make_jpeg(320, 240, extra=b"erased-fixture")
+        erased = _make_image("JPEG", 320, 240, "gray")
         encoded = base64.b64encode(erased).decode("ascii")
+
+        sent: list[bytes] = []
 
         def respond(request: httpx.Request) -> httpx.Response:
             self.assertEqual(request.method, "POST")
@@ -363,7 +379,11 @@ class TestApiGateway(unittest.TestCase):
             self.assertEqual(request.headers["x-ti-app-id"], settings.app_id)
             self.assertEqual(request.headers["x-ti-secret-code"], settings.secret_code)
             self.assertEqual(request.headers["content-type"], "application/octet-stream")
-            self.assertEqual(request.content, JPEG)
+            sent.append(request.content)
+            with Image.open(BytesIO(request.content)) as decoded:
+                decoded.load()
+                self.assertEqual(decoded.format, "JPEG")
+                self.assertEqual(decoded.size, (320, 240))
             return httpx.Response(
                 200,
                 json={
@@ -380,8 +400,15 @@ class TestApiGateway(unittest.TestCase):
             AppSettings(eraser_provider="textin", textin=settings), eraser_provider=provider
         )
         with TestClient(app) as client:
-            self.assertEqual(client.get("/api/v1/health").json()["provider_name"], "textin")
-            result = client.post("/api/v1/erase", files=JPEG_UPLOAD)
+            health = client.get("/api/v1/health").json()
+            self.assertEqual(health["provider_name"], "textin")
+            self.assertEqual(
+                health["upload_constraints"]["accepted_input_formats"],
+                ["jpeg", "png", "webp", "bmp", "heic"],
+            )
+            result = client.post(
+                "/api/v1/erase", files={"file": ("paper.heic", HEIC, "image/heic")}
+            )
             self.assertEqual(result.status_code, 200)
             task = result.json()
             self.assertEqual(task["provider_name"], "textin")
@@ -395,7 +422,9 @@ class TestApiGateway(unittest.TestCase):
             self.assertEqual(artifact.headers["content-type"], "image/jpeg")
             self.assertEqual(artifact.content, erased)
             restore = client.get(task["fallback"]["restore_source_image_url"])
-            self.assertEqual(restore.content, JPEG)
+            self.assertEqual(sent, [restore.content])
+            original = client.get(f"/api/v1/artifacts/{task['original_artifact_id']}")
+            self.assertEqual(original.content, HEIC)
 
     def test_failed_provider_call_rolls_back_stored_artifacts(self) -> None:
         settings = TextInSettings(app_id="offline-app", secret_code="offline-secret", max_retries=0)
@@ -419,7 +448,7 @@ class TestApiGateway(unittest.TestCase):
 
     def test_textin_dimension_mismatch_returns_502_and_cleans_up(self) -> None:
         settings = TextInSettings(app_id="offline-app", secret_code="offline-secret")
-        wrong_dims = _make_jpeg(640, 480)
+        wrong_dims = _make_image("JPEG", 640, 480)
         encoded = base64.b64encode(wrong_dims).decode("ascii")
         store = InMemoryArtifactStore()
         provider = TextInEraserProvider(
@@ -492,6 +521,8 @@ class TestApiGateway(unittest.TestCase):
                     self.assertNotIn(private, response.text)
 
     def test_configuration_and_unexpected_errors_return_safe_500_envelopes(self) -> None:
+        with self.assertRaises(ConfigurationError):
+            create_app(AppSettings(), preprocess_concurrency=0)
         with TestClient(create_app(AppSettings(eraser_provider="textin"))) as client:
             response = client.post("/api/v1/erase", files=JPEG_UPLOAD)
             self.assert_api_error(response, 500, "CONFIGURATION_ERROR")
