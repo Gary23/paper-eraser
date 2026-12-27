@@ -291,6 +291,13 @@ class TestOpenCVPreprocessor(unittest.TestCase):
         self.assertEqual(result.coordinate_space.rotation_applied_degrees, 0)
         self.assertEqual((result.image.width, result.image.height), (760, 500))
 
+    def test_portrait_frame_with_sideways_text_is_rotated(self) -> None:
+        landscape_exam = _exam((760, 500))
+        portrait_sideways = landscape_exam.transpose(Image.Transpose.ROTATE_90)
+        result = self.process(_payload(portrait_sideways))
+        self.assertEqual(result.coordinate_space.rotation_applied_degrees, 90)
+        self.assertEqual((result.image.width, result.image.height), (760, 500))
+
     def test_tilted_portrait_quad_preserves_top_edge_orientation(self) -> None:
         photo = Image.new("RGB", (1000, 1000), "#303030")
         draw = ImageDraw.Draw(photo)

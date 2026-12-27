@@ -121,7 +121,7 @@ def _line_score(ink: _Pixels) -> int:
 
 def _is_sideways(gray: _Pixels) -> bool:
     height, width = gray.shape
-    if width <= 1.15 * height or height < 32:
+    if min(height, width) < 32:
         return False
     ink = cv2.adaptiveThreshold(
         gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, 31, 12
