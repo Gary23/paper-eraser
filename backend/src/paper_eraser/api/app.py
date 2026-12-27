@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import json
 import logging
 import re
 from collections.abc import AsyncIterator
@@ -40,7 +41,11 @@ from paper_eraser.domain.errors import (
     PaperEraserError,
     UnsupportedModeError,
 )
-from paper_eraser.domain.models import ClientUploadConstraints, PreprocessOptions
+from paper_eraser.domain.models import (
+    ClientUploadConstraints,
+    NormalizedCropRect,
+    PreprocessOptions,
+)
 from paper_eraser.pipeline import ErasePipeline
 from paper_eraser.ports import ArtifactStore, EraserProvider, ImagePreprocessor, TaskResultStore
 
@@ -243,6 +248,44 @@ def _parse_optional_positive_int(raw: Any) -> int | None:
     return value
 
 
+_MANUAL_ROTATIONS = {"0": 0, "90": 90, "180": 180, "270": 270}
+_MAX_CROP_JSON_CHARS = 1024
+
+
+def _parse_manual_rotation(raw: object) -> int | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise InvalidImageError("Invalid manual rotation.")
+    angle = _MANUAL_ROTATIONS.get(raw.strip(" \t"))
+    if angle is None:
+        raise InvalidImageError("Invalid manual rotation.")
+    return angle
+
+
+def _crop_object(pairs: list[tuple[str, Any]]) -> NormalizedCropRect:
+    fields = dict(pairs)
+    if len(pairs) != 4 or fields.keys() != {"left", "top", "right", "bottom"}:
+        raise InvalidImageError("Invalid crop rectangle fields.")
+    rect = NormalizedCropRect(**fields)
+    rect.validate()
+    return rect
+
+
+def _parse_manual_crop(raw: object) -> NormalizedCropRect | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or len(raw) > _MAX_CROP_JSON_CHARS:
+        raise InvalidImageError("Expected a valid JSON crop rectangle.")
+    try:
+        rect = json.loads(raw, object_pairs_hook=_crop_object)
+    except (ValueError, RecursionError):
+        raise InvalidImageError("Invalid crop rectangle JSON.") from None
+    if not isinstance(rect, NormalizedCropRect):
+        raise InvalidImageError("Expected a JSON crop rectangle.")
+    return rect
+
+
 def _validate_task_id(raw: Any) -> str | None:
     if raw is None:
         return None
@@ -298,6 +341,9 @@ def _build_router(
             normalize_size = _parse_bool_field(form.get("normalize_size"), default=True)
             max_long_edge_px = _parse_optional_positive_int(form.get("max_long_edge_px"))
 
+            manual_rotation = _parse_manual_rotation(form.get("manual_rotation_degrees"))
+            manual_crop = _parse_manual_crop(form.get("manual_crop_rect"))
+
             content = await run_in_threadpool(
                 _read_upload,
                 raw_file,
@@ -320,6 +366,8 @@ def _build_router(
             preprocess_options=replace(
                 options,
                 auto_orient=auto_orient,
+                manual_rotation_degrees=manual_rotation,
+                manual_crop_rect=manual_crop,
                 auto_crop_dewarp=auto_crop_dewarp,
                 normalize_size=normalize_size,
                 max_long_edge_px=max_long_edge_px or options.max_long_edge_px,

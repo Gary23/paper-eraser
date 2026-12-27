@@ -1,5 +1,6 @@
 package com.papereraser.android.core.network
 
+import com.papereraser.android.core.imaging.PreUploadPreparationReport
 import com.papereraser.android.core.model.ApiErrorDto
 import com.papereraser.android.core.model.EraseMode
 import com.papereraser.android.core.model.EraseResponseDto
@@ -50,7 +51,20 @@ data class SubmitEraseRequest(
     /** Phase 1 locks this to `EraseMode.RAW_ERASE`; reserved seam for Phase 2. */
     val mode: EraseMode = EraseMode.RAW_ERASE,
     val preprocessOptions: PreprocessOptionsDto = PreprocessOptionsDto(),
-)
+) {
+    companion object {
+        fun fromPreparationReport(
+            report: PreUploadPreparationReport,
+            clientTaskId: String? = null,
+            mode: EraseMode = EraseMode.RAW_ERASE,
+        ): SubmitEraseRequest = SubmitEraseRequest(
+            payload = report.payload,
+            clientTaskId = clientTaskId,
+            mode = mode,
+            preprocessOptions = report.recommendedPreprocessOptions,
+        )
+    }
+}
 
 sealed interface GatewayResult<out T> {
     data class Success<T>(val data: T) : GatewayResult<T>

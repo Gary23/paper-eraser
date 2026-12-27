@@ -221,6 +221,60 @@ class TestApiGateway(unittest.TestCase):
                 with Image.open(BytesIO(client.get(fallback[key]).content)) as decoded:
                     self.assertEqual(decoded.size, (120, 160))
 
+    def test_manual_rotation_and_crop_round_trip(self) -> None:
+        with TestClient(create_app(AppSettings())) as client:
+            response = client.post(
+                "/api/v1/erase",
+                files=JPEG_UPLOAD,
+                data={
+                    "manual_rotation_degrees": "270",
+                    "manual_crop_rect": '{"left":0.25,"top":0,"right":1,"bottom":0.5}',
+                },
+            )
+            self.assertEqual(response.status_code, 200)
+            task = response.json()
+            self.assertEqual(client.get(f"/api/v1/tasks/{task['task_id']}").json(), task)
+            fallback = task["fallback"]
+            space = fallback["coordinate_space"]
+            self.assertEqual(space["rotation_applied_degrees"], 270)
+            self.assertTrue(space["cropped"])
+            self.assertFalse(space["dewarped"])
+            self.assertEqual((space["width"], space["height"]), (180, 160))
+            for key in ("restore_source_image_url", "erased_image_url"):
+                with Image.open(BytesIO(client.get(fallback[key]).content)) as decoded:
+                    self.assertEqual(decoded.size, (180, 160))
+
+    def test_invalid_manual_fields_rejected_before_preprocessing(self) -> None:
+        spy = RecordingPreprocessor()
+        cases = [
+            {"manual_rotation_degrees": "45"},
+            {"manual_rotation_degrees": "90.0"},
+            {"manual_rotation_degrees": "\x1c90"},
+            {"manual_rotation_degrees": "90\x1f"},
+        ]
+        for raw in (
+            "{",
+            "[]",
+            "null",
+            "{" + '"a":1,' * 200 + '"b":2}',
+            '{"left":0,"top":0,"right":1}',
+            '{"left":0,"top":0,"right":1,"bottom":1,"extra":0}',
+            '{"left":1,"left":0,"top":0,"right":1,"bottom":1}',
+            '{"left":false,"top":0,"right":1,"bottom":1}',
+            '{"left":"0","top":0,"right":1,"bottom":1}',
+            '{"left":0,"top":NaN,"right":1,"bottom":1}',
+            '{"left":0,"top":0,"right":1e999,"bottom":1}',
+            '{"left":0,"top":0,"right":1,"bottom":1.1}',
+            '{"left":0.6,"top":0,"right":0.5,"bottom":1}',
+        ):
+            cases.append({"manual_crop_rect": raw})
+        with TestClient(create_app(AppSettings(), preprocessor=spy)) as client:
+            for data in cases:
+                with self.subTest(data=data):
+                    response = client.post("/api/v1/erase", files=JPEG_UPLOAD, data=data)
+                    self.assert_api_error(response, 400, "INVALID_IMAGE")
+        self.assertEqual(spy.options, [])
+
     def test_form_overrides_use_configured_preprocess_defaults(self) -> None:
         spy = RecordingPreprocessor()
         config = PreprocessSettings(max_long_edge_px=1800, max_payload_mb=2, jpeg_quality=82)

@@ -68,12 +68,22 @@ data class HealthStatusDto(
     val uploadConstraints: ClientUploadConstraintsDto,
 )
 
+/** Crop bounds in the rotated image, normalized to [0f, 1f]. */
+data class NormalizedCropRectDto(
+    val left: Float = 0f,
+    val top: Float = 0f,
+    val right: Float = 1f,
+    val bottom: Float = 1f,
+)
+
 /** Mirrors backend `PreprocessOptions` / `PreprocessOptionsDTO`. */
 data class PreprocessOptionsDto(
     val autoOrient: Boolean = true,
     val autoCropDewarp: Boolean = true,
     val normalizeSize: Boolean = true,
     val maxLongEdgePx: Int? = null,
+    val manualRotationDegrees: Int? = null, // Clockwise: 0, 90, 180, or 270
+    val manualCropRect: NormalizedCropRectDto? = null,
 )
 
 /**

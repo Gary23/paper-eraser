@@ -4,6 +4,7 @@ import com.papereraser.android.core.config.PortraitOrientationPolicy
 import com.papereraser.android.core.config.SafeAreaInsetsDp
 import com.papereraser.android.core.imaging.FlashMode
 import com.papereraser.android.core.imaging.PaperEdgeGuideFrame
+import com.papereraser.android.core.imaging.RawCapturedImageRef
 import com.papereraser.android.core.model.ApiErrorDto
 import com.papereraser.android.core.model.BrushConfig
 import com.papereraser.android.core.model.ClientUploadConstraintsDto
@@ -13,6 +14,7 @@ import com.papereraser.android.core.model.EraseResponseDto
 import com.papereraser.android.core.model.ExportTarget
 import com.papereraser.android.core.model.FallbackCanvasDocument
 import com.papereraser.android.core.model.GestureArbitrationMode
+import com.papereraser.android.core.model.NormalizedCropRectDto
 import com.papereraser.android.core.model.PortraitBottomBarTab
 import com.papereraser.android.core.model.StrokeHistoryState
 import com.papereraser.android.core.model.ViewportTransform
@@ -25,6 +27,7 @@ import com.papereraser.android.core.model.ViewportTransform
  */
 enum class PortraitWorkspacePhase {
     CAPTURE_GUIDE,
+    CROP_ROTATE_REVIEW,
     PRE_COMPRESSING,
     UPLOADING,
     ERASING,
@@ -33,6 +36,12 @@ enum class PortraitWorkspacePhase {
     EXPORTING,
     ERROR,
 }
+
+data class PendingCropReviewState(
+    val imageRef: RawCapturedImageRef,
+    val rotationDegrees: Int = 0,
+    val cropRect: NormalizedCropRectDto = NormalizedCropRectDto(),
+)
 
 /**
  * Tracks mobile app background/foreground interruptions while an upload/erasure
@@ -76,4 +85,5 @@ data class PortraitWorkspaceUiState(
     val chrome: PortraitChromeState = PortraitChromeState(),
     val recovery: BackgroundRecoveryState = BackgroundRecoveryState(),
     val error: ApiErrorDto? = null,
+    val pendingCropReview: PendingCropReviewState? = null,
 )

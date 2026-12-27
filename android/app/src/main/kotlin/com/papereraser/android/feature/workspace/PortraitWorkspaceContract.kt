@@ -8,6 +8,7 @@ import com.papereraser.android.core.imaging.RawCapturedImageRef
 import com.papereraser.android.core.model.BrushToolKind
 import com.papereraser.android.core.model.ComparisonMode
 import com.papereraser.android.core.model.ExportTarget
+import com.papereraser.android.core.model.NormalizedCropRectDto
 import com.papereraser.android.core.model.PortraitBottomBarTab
 
 /**
@@ -18,6 +19,12 @@ sealed interface PortraitWorkspaceIntent {
     data class UpdateSafeAreaInsets(val insets: SafeAreaInsetsDp) : PortraitWorkspaceIntent
     data class UpdateCaptureGuide(val frame: PaperEdgeGuideFrame) : PortraitWorkspaceIntent
     data class ToggleFlashMode(val flashMode: FlashMode) : PortraitWorkspaceIntent
+
+    data class BeginCropReview(val imageRef: RawCapturedImageRef) : PortraitWorkspaceIntent
+    data object RotateCropClockwise90 : PortraitWorkspaceIntent
+    data class UpdateCropRect(val cropRect: NormalizedCropRectDto) : PortraitWorkspaceIntent
+    data object ResetCropAndRotation : PortraitWorkspaceIntent
+    data object ConfirmCropAndErase : PortraitWorkspaceIntent
 
     data class SubmitCapturedImage(val imageRef: RawCapturedImageRef) : PortraitWorkspaceIntent
     data object RetryLastFailedTask : PortraitWorkspaceIntent

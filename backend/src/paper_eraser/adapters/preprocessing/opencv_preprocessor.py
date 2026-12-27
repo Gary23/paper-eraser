@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from io import BytesIO
+from math import isclose
 from time import perf_counter
 
 import cv2
@@ -20,6 +21,7 @@ from paper_eraser.domain.errors import InvalidImageError
 from paper_eraser.domain.models import (
     CanonicalCoordinateSpace,
     ImagePayload,
+    NormalizedCropRect,
     Point2D,
     PreprocessOptions,
     PreprocessResult,
@@ -33,23 +35,34 @@ _PREVIEW_EDGE = 1200
 _MIN_WORKING_EDGE = 4000
 # Clockwise rotation, with any horizontal reflection applied afterwards.
 _EXIF_ROTATION = {3: 180, 4: 180, 5: 90, 6: 90, 7: 270, 8: 270}
+_CLOCKWISE_TRANSPOSE = {
+    90: Image.Transpose.ROTATE_270,
+    180: Image.Transpose.ROTATE_180,
+    270: Image.Transpose.ROTATE_90,
+}
 _Pixels = NDArray[np.uint8]
 _Quad = tuple[Point2D, Point2D, Point2D, Point2D]
 
 
-def _apply_orientation(source: Image.Image, content: bytes) -> int:
+def _apply_orientation(source: Image.Image, content: bytes, *, orient: bool = True) -> int:
     exif = source.getexif()
     orientation = exif.get(274, 1)
     if source.format == "HEIF":
         container_transform = probe_heic_primary_transform(content)
         if container_transform is not None:
-            # libheif already applied primary-item irot/imir; avoid double-rotating via EXIF.
+            # libheif already applied primary-item irot/imir on decode; reflect it even when auto_orient=False.
             irot_cw, _ = container_transform
+            if not orient:
+                return irot_cw
             exif_rot = _EXIF_ROTATION.get(orientation, 0)
             return irot_cw if orientation == 1 else (irot_cw or exif_rot)
+        if not orient:
+            return 0
         if source.info.get("original_orientation"):
             orientation = source.info["original_orientation"]
             exif[274] = orientation
+    elif not orient:
+        return 0
     ImageOps.exif_transpose(source, in_place=True)
     return _EXIF_ROTATION.get(orientation, 0)
 
@@ -66,7 +79,7 @@ def _decode(image: ImagePayload, orient: bool) -> tuple[Image.Image, int]:
             if source.width * source.height > _MAX_PIXELS:
                 raise InvalidImageError("Too many image pixels.", code=ErrorCode.IMAGE_TOO_LARGE)
             source.load()
-            rotation = _apply_orientation(source, image.content) if orient else 0
+            rotation = _apply_orientation(source, image.content, orient=orient)
             if "A" in source.getbands() or "transparency" in source.info:
                 rgba = source if source.mode == "RGBA" else source.convert("RGBA")
                 rgb = Image.new("RGB", rgba.size, "white")
@@ -241,6 +254,24 @@ def _dewarp(
     return Image.fromarray(warped), (tl, tr, br, bl)
 
 
+def _manual_crop(image: Image.Image, rect: NormalizedCropRect) -> tuple[Image.Image, _Quad]:
+    left, right = rect.left * image.width, rect.right * image.width
+    top, bottom = rect.top * image.height, rect.bottom * image.height
+    # Reject subpixel selections even when rounding would span a pixel boundary.
+    shortest = min(right - left, bottom - top)
+    # Add tiny tolerance so exact half-pixel spans (e.g. 14.499999999999998) do not collapse.
+    x0 = min(image.width, int(left + 0.5 + 1e-9))
+    y0 = min(image.height, int(top + 0.5 + 1e-9))
+    x1 = min(image.width, int(right + 0.5 + 1e-9))
+    y1 = min(image.height, int(bottom + 0.5 + 1e-9))
+    if (shortest < 1 and not isclose(shortest, 1)) or x0 >= x1 or y0 >= y1:
+        raise InvalidImageError("Crop must span at least one pixel on each axis.")
+    quad = (Point2D(x0, y0), Point2D(x1, y0), Point2D(x1, y1), Point2D(x0, y1))
+    if (x0, y0, x1, y1) == (0, 0, image.width, image.height):
+        return image, quad
+    return image.crop((x0, y0, x1, y1)), quad
+
+
 def _encode(image: Image.Image, options: PreprocessOptions) -> tuple[bytes, tuple[int, int], float]:
     """Prefer preserving resolution. Shrink only when quality adjustment is insufficient."""
     original_edge = max(image.size)
@@ -287,13 +318,21 @@ class OpenCVPreprocessor:
             raise InvalidImageError("Output must be JPEG or PNG.")
         if options.normalize_size and options.max_long_edge_px <= 0:
             raise InvalidImageError("Long edge must be positive.")
+        angle = options.manual_rotation_degrees
+        if angle is not None and (type(angle) is not int or angle not in (0, 90, 180, 270)):
+            raise InvalidImageError("Invalid manual rotation.")
+        rect = options.manual_crop_rect
+        if rect is not None:
+            if not isinstance(rect, NormalizedCropRect):
+                raise InvalidImageError("Invalid crop rectangle.")
+            rect.validate()
         rgb, rotation = _decode(image, options.auto_orient)
         quad = None
         pre_scale = 1.0
         quad_scale = (1.0, 1.0)
 
         # Bound working resolution before heavy numpy/OpenCV perspective allocation on 2C2G hosts.
-        if options.normalize_size:
+        if options.normalize_size and rect is None:
             working_edge = max(_MIN_WORKING_EDGE, options.max_long_edge_px * 2)
             if max(rgb.size) > working_edge:
                 orig_w, orig_h = rgb.size
@@ -303,20 +342,32 @@ class OpenCVPreprocessor:
                 quad_scale = (orig_w / rgb.width, orig_h / rgb.height)
                 pre_scale = rgb.width / orig_w
 
-        if options.auto_orient or options.auto_crop_dewarp:
+        gray = None
+        if angle is None and options.auto_orient:
             gray = _preview(rgb)
-            if options.auto_orient and _is_sideways(gray):
-                transposed = rgb.transpose(Image.Transpose.ROTATE_270)
-                rgb.close()
-                rgb = transposed
-                gray = np.rot90(gray, -1)
+            angle = 90 if _is_sideways(gray) else 0
+        if angle:
+            transposed = rgb.transpose(_CLOCKWISE_TRANSPOSE[angle])
+            rgb.close()
+            rgb = transposed
+            if gray is not None:
+                gray = np.rot90(gray, -(angle // 90))
+            if angle in (90, 270):
                 quad_scale = (quad_scale[1], quad_scale[0])
-                rotation = (rotation + 90) % 360
-            if options.auto_crop_dewarp:
-                warped, quad = _dewarp(rgb, gray, quad_scale=quad_scale)
-                if warped is not rgb:
-                    rgb.close()
-                    rgb = warped
+            rotation = (rotation + angle) % 360
+
+        if rect is not None:
+            cropped, quad = _manual_crop(rgb, rect)
+            if cropped is not rgb:
+                rgb.close()
+                rgb = cropped
+        elif options.auto_crop_dewarp:
+            if gray is None:
+                gray = _preview(rgb)
+            warped, quad = _dewarp(rgb, gray, quad_scale=quad_scale)
+            if warped is not rgb:
+                rgb.close()
+                rgb = warped
         content, (width, height), encode_scale = _encode(rgb, options)
         rgb.close()
         total_scale = encode_scale if quad is not None else pre_scale * encode_scale
@@ -326,7 +377,7 @@ class OpenCVPreprocessor:
             height=height,
             rotation_applied_degrees=rotation,
             cropped=quad is not None,
-            dewarped=quad is not None,
+            dewarped=quad is not None and rect is None,
             crop_quad=quad,
             scale_factor=total_scale,
         )

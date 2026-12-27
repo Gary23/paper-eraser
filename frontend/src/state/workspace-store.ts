@@ -2,7 +2,7 @@
  * Platform-agnostic fixed-portrait workspace state machine contract (Phase 1 skeleton).
  *
  * Models the single-paper mobile Phase 1 lifecycle:
- *   idle/capture_ready -> pre_compressing -> uploading -> erasing
+ *   idle/capture_ready -> crop_rotate_review -> pre_compressing -> uploading -> erasing
  *   (or recovering_task after backgrounding) -> fallback_editing -> exporting
  *
  * Notice: No user auth, payment, or Phase 2 dual-mode UI state is included here.
@@ -23,12 +23,14 @@ import type {
   ClientUploadConstraintsDTO,
   EraseMode,
   EraseResponseDTO,
+  NormalizedCropRectDTO,
 } from '../contracts/erase-api';
 import { createInitialViewportTransform } from '../editor/brush-engine';
 
 export type WorkspacePhase =
   | 'idle'
   | 'capture_ready'
+  | 'crop_rotate_review'
   | 'pre_compressing'
   | 'uploading'
   | 'erasing'
@@ -57,11 +59,41 @@ export interface BackgroundRecoveryState {
   readonly lastSubmittedAtMs: number | null;
 }
 
+export interface PendingCropReview {
+  readonly imageName: string;
+  readonly manualRotationDegrees: 0 | 90 | 180 | 270;
+  readonly cropRect: NormalizedCropRectDTO;
+}
+
+/** Platform-agnostic crop/rotate review actions (aligned with Android `PortraitWorkspaceIntent`). */
+export type WorkspaceCropReviewIntent =
+  | { readonly type: 'begin_crop_review'; readonly imageName: string }
+  | { readonly type: 'rotate_crop_clockwise_90' }
+  | { readonly type: 'update_crop_rect'; readonly cropRect: NormalizedCropRectDTO }
+  | { readonly type: 'reset_crop_and_rotation' }
+  | { readonly type: 'confirm_crop_and_erase' };
+
+export function rotateClockwise90(
+  degrees: 0 | 90 | 180 | 270,
+): 0 | 90 | 180 | 270 {
+  switch (degrees) {
+    case 0:
+      return 90;
+    case 90:
+      return 180;
+    case 180:
+      return 270;
+    case 270:
+      return 0;
+  }
+}
+
 export interface EraseWorkspaceState {
   readonly phase: WorkspacePhase;
   /** Phase 1 locks this to `'raw_erase'`; reserved for Phase 2 mode selector. */
   readonly selectedMode: EraseMode;
   readonly uploadConstraints: ClientUploadConstraintsDTO | null;
+  readonly pendingCropReview: PendingCropReview | null;
   readonly lastResponse: EraseResponseDTO | null;
   readonly canvasDocument: FallbackCanvasDocument | null;
   readonly portraitLayout: PortraitLayoutState;
@@ -74,6 +106,7 @@ export function createInitialWorkspaceState(): EraseWorkspaceState {
     phase: 'idle',
     selectedMode: 'raw_erase',
     uploadConstraints: null,
+    pendingCropReview: null,
     lastResponse: null,
     canvasDocument: null,
     portraitLayout: {

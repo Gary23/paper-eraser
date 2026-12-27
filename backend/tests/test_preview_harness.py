@@ -59,6 +59,51 @@ class TestPreviewHarness(unittest.TestCase):
                 self.assertEqual(image.format, fmt.upper())
                 self.assertLessEqual(max(image.size), 760)
 
+    def test_manual_overrides_rotate_overlay_and_crop_output(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            page = Image.new("RGB", (160, 120), "white")
+            page.paste("red", (0, 0, 80, 60))
+            page.getexif()[274] = 6
+            page.save(root / "photo.png", exif=page.getexif())
+            report = root / "report.html"
+            for angle, total in ((180, 270), (270, 0)):
+                with self.subTest(angle=angle):
+                    subprocess.run(
+                        [
+                            sys.executable,
+                            str(SCRIPT),
+                            "--input-dir",
+                            str(root),
+                            "--output",
+                            str(report),
+                            "--target-format",
+                            "png",
+                            "--manual-rotation",
+                            str(angle),
+                            "--manual-crop",
+                            "0,0,0.5,0.5",
+                        ],
+                        cwd=ROOT,
+                        check=True,
+                        capture_output=True,
+                    )
+                    html = report.read_text(encoding="utf-8")
+                    self.assertIn(f"<td>{total}°</td><td>True</td><td>False</td>", html)
+                    overlay, output = re.findall(r'data:image/png;base64,([^"]+)', html)
+                    expected = page.rotate(-total, expand=True)
+                    w, h = expected.size
+                    with Image.open(BytesIO(b64decode(overlay))) as preview:
+                        self.assertEqual(preview.size, expected.size)
+                        for point in ((w // 4, h // 4), (w // 4, 3 * h // 4)):
+                            self.assertEqual(preview.getpixel(point), expected.getpixel(point))
+                        self.assertEqual(preview.getpixel((w // 2, h // 4)), (51, 245, 166))
+                    with Image.open(BytesIO(b64decode(output))) as cropped:
+                        self.assertEqual(cropped.size, (w // 2, h // 2))
+                        self.assertEqual(
+                            cropped.tobytes(), expected.crop((0, 0, w // 2, h // 2)).tobytes()
+                        )
+
     def test_directory_report_escapes_names_and_handles_invalid_images(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

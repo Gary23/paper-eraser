@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 from paper_eraser.domain.enums import BrushToolKind, EraseMode, ImageFormat, TaskStatus
+from paper_eraser.domain.errors import InvalidImageError
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,6 +62,25 @@ class ClientUploadConstraints:
 
 
 @dataclass(frozen=True, slots=True)
+class NormalizedCropRect:
+    """Crop bounds in the rotated image, normalized to [0.0, 1.0]."""
+
+    left: float = 0.0
+    top: float = 0.0
+    right: float = 1.0
+    bottom: float = 1.0
+
+    def validate(self) -> None:
+        bounds = (self.left, self.top, self.right, self.bottom)
+        if not (
+            all(type(value) in (int, float) for value in bounds)
+            and 0 <= self.left < self.right <= 1
+            and 0 <= self.top < self.bottom <= 1
+        ):
+            raise InvalidImageError("Invalid normalized crop bounds.")
+
+
+@dataclass(frozen=True, slots=True)
 class PreprocessOptions:
     """Configuration flags controlling the independent preprocessing stage.
 
@@ -75,6 +95,8 @@ class PreprocessOptions:
     max_payload_bytes: int = 8 * 1024 * 1024
     target_format: ImageFormat = ImageFormat.JPEG
     jpeg_quality: int = 90
+    manual_rotation_degrees: int | None = None  # Clockwise: 0, 90, 180, or 270
+    manual_crop_rect: NormalizedCropRect | None = None
 
 
 @dataclass(frozen=True, slots=True)

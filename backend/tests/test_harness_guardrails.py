@@ -200,6 +200,7 @@ def canonicalize_python_type(annotation: ast.expr) -> tuple[str, bool]:
         "str": "str",
         "tuple[str, ...]": "list[str]",
         "ImageFormat": "ImageFormat",
+        "NormalizedCropRect": "NormalizedCropRectDTO",
         "ClientUploadConstraintsDTO": "ClientUploadConstraintsDTO",
         "CoordinateSpaceDTO": "CoordinateSpaceDTO",
         "ManualFallbackDTO": "ManualFallbackDTO",
@@ -210,16 +211,17 @@ def canonicalize_python_type(annotation: ast.expr) -> tuple[str, bool]:
     raise ValueError(f"Unsupported Python DTO annotation: {text!r}")
 
 
-def canonicalize_ts_type(raw_type: str, *, optional: bool) -> tuple[str, bool]:
-    text = raw_type.strip()
-    nullable = optional
-    if text.endswith("| null"):
-        nullable = True
-        text = text[: -len("| null")].strip()
+def canonicalize_ts_type(raw_type: str) -> tuple[str, bool]:
+    members = {member.strip() for member in raw_type.split("|")}
+    nullable = "null" in members
+    members.discard("null")
+    if members == {"0", "90", "180", "270"}:
+        return "right_angle_degrees", nullable
+    if len(members) != 1:
+        raise ValueError(f"Unsupported TypeScript DTO type: {raw_type!r}")
+    text = members.pop()
     if text.startswith("readonly "):
         text = text[len("readonly ") :].strip()
-    if re.fullmatch(r"0\s*\|\s*90\s*\|\s*180\s*\|\s*270", text):
-        return "int", nullable
     mapping = {
         "number": "number",
         "boolean": "bool",
@@ -230,6 +232,7 @@ def canonicalize_ts_type(raw_type: str, *, optional: bool) -> tuple[str, bool]:
         "BrushToolKind[]": "list[BrushToolKind]",
         "EraseMode": "EraseMode",
         "TaskStatus": "TaskStatus",
+        "NormalizedCropRectDTO": "NormalizedCropRectDTO",
         "ClientUploadConstraintsDTO": "ClientUploadConstraintsDTO",
         "CoordinateSpaceDTO": "CoordinateSpaceDTO",
         "ManualFallbackDTO": "ManualFallbackDTO",
@@ -257,6 +260,7 @@ def canonicalize_kotlin_type(raw_type: str) -> tuple[str, bool]:
         "List<ImageFormat>": "list[ImageFormat]",
         "List<EraseMode>": "list[EraseMode]",
         "List<BrushToolKind>": "list[BrushToolKind]",
+        "NormalizedCropRectDto": "NormalizedCropRectDTO",
         "ClientUploadConstraintsDto": "ClientUploadConstraintsDTO",
         "CoordinateSpaceDto": "CoordinateSpaceDTO",
         "ManualFallbackDto": "ManualFallbackDTO",
@@ -267,8 +271,8 @@ def canonicalize_kotlin_type(raw_type: str) -> tuple[str, bool]:
     raise ValueError(f"Unsupported Kotlin DTO type: {raw_type!r}")
 
 
-def parse_ts_dto_fields(body: str, dto_name: str) -> dict[str, tuple[str, bool]]:
-    fields: dict[str, tuple[str, bool]] = {}
+def parse_ts_dto_fields(body: str, dto_name: str) -> dict[str, tuple[str, bool, bool]]:
+    fields: dict[str, tuple[str, bool, bool]] = {}
     for raw_line in body.splitlines():
         line = raw_line.strip()
         if not line:
@@ -279,10 +283,8 @@ def parse_ts_dto_fields(body: str, dto_name: str) -> dict[str, tuple[str, bool]]
         name = match.group("name")
         if name in fields:
             raise ValueError(f"Duplicate TypeScript field {name!r} in {dto_name}DTO")
-        fields[name] = canonicalize_ts_type(
-            match.group("type"),
-            optional=match.group("opt") is not None,
-        )
+        field_type, nullable = canonicalize_ts_type(match.group("type"))
+        fields[name] = field_type, nullable, match.group("opt") is not None
     if not fields:
         raise ValueError(f"Empty TypeScript DTO: {dto_name}DTO")
     return fields
@@ -331,7 +333,7 @@ def types_compatible(py_type: str, ts_type: str, kt_type: str) -> bool:
     if py_type != kt_type:
         return False
     if py_type == "int":
-        return ts_type in {"number", "int"}
+        return ts_type in {"number", "right_angle_degrees"}
     if py_type == "float":
         return ts_type == "number"
     return ts_type == py_type
@@ -556,15 +558,22 @@ class TestCrossEndContracts(unittest.TestCase):
         python = ast.parse(read(BACKEND / "api/schemas.py"))
         classes = {node.name: node for node in python.body if isinstance(node, ast.ClassDef)}
         models = ast.parse(read(BACKEND / "domain/models.py"))
-        options = next(
-            node for node in models.body
-            if isinstance(node, ast.ClassDef) and node.name == "PreprocessOptions"
-        )
-        classes["PreprocessOptionsDTO"] = options
+        domain_dtos = ("NormalizedCropRect", "PreprocessOptions")
+        classes.update({
+            f"{node.name}DTO": node
+            for node in models.body
+            if isinstance(node, ast.ClassDef) and node.name in domain_dtos
+        })
         typescript = without_source_comments(read(FRONTEND / "src/contracts/erase-api.ts"))
         kotlin = without_source_comments(read(KOTLIN / "model/EraseApiModels.kt"))
+        ts_optional_fields = {
+            ("ApiError", "provider_request_id"),
+            ("PreprocessOptions", "max_long_edge_px"),
+            ("PreprocessOptions", "manual_rotation_degrees"),
+            ("PreprocessOptions", "manual_crop_rect"),
+        }
 
-        for name in (*API_DTOS, "PreprocessOptions"):
+        for name in (*API_DTOS, *domain_dtos):
             with self.subTest(dto=name):
                 ts_body = self.declaration(
                     typescript, rf"\binterface\s+{name}DTO\s*\{{([^}}]+)\}}", name,
@@ -582,13 +591,13 @@ class TestCrossEndContracts(unittest.TestCase):
                     if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)
                 }
 
-                self.assertEqual(set(kt_fields.keys()), set(ts_fields.keys()))
                 if name == "PreprocessOptions":
-                    self.assertLessEqual(set(ts_fields.keys()), set(py_fields.keys()))
-                else:
-                    self.assertEqual(set(ts_fields.keys()), set(py_fields.keys()))
+                    for field_name in ("max_payload_bytes", "target_format", "jpeg_quality"):
+                        py_fields.pop(field_name, None)  # Backend-only configuration
+                self.assertEqual(kt_fields.keys(), py_fields.keys())
+                self.assertEqual(ts_fields.keys(), py_fields.keys())
 
-                for field_name, (ts_type, ts_nullable) in ts_fields.items():
+                for field_name, (ts_type, ts_nullable, ts_optional) in ts_fields.items():
                     kt_type, kt_nullable = kt_fields[field_name]
                     py_raw_type, py_nullable = py_fields[field_name]
                     py_type = python_field_expected_type(name, field_name, py_raw_type)
@@ -598,9 +607,16 @@ class TestCrossEndContracts(unittest.TestCase):
                         f"Type mismatch in {name}.{field_name}: "
                         f"py={py_type}, ts={ts_type}, kt={kt_type}",
                     )
+                    if name == "PreprocessOptions" and field_name == "manual_rotation_degrees":
+                        self.assertEqual(ts_type, "right_angle_degrees")
+                    self.assertEqual(
+                        ts_optional,
+                        (name, field_name) in ts_optional_fields,
+                        f"TypeScript optionality mismatch in {name}.{field_name}",
+                    )
                     if name == "PreprocessOptions" and field_name == "max_long_edge_px":
-                        # Wire DTO allows omitting override; domain model uses default 2400.
-                        self.assertTrue(ts_nullable and kt_nullable and not py_nullable)
+                        # Kotlin uses null and TypeScript uses omission for the domain default.
+                        self.assertEqual((ts_nullable, kt_nullable, py_nullable), (False, True, False))
                     else:
                         self.assertEqual(
                             (ts_nullable, kt_nullable),

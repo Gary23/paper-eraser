@@ -26,11 +26,21 @@ export interface ClientUploadConstraintsDTO {
   readonly recommend_client_exif_orient: boolean;
 }
 
+/** Crop bounds in the rotated image, normalized to [0, 1]. */
+export interface NormalizedCropRectDTO {
+  readonly left: number;
+  readonly top: number;
+  readonly right: number;
+  readonly bottom: number;
+}
+
 export interface PreprocessOptionsDTO {
   readonly auto_orient: boolean;
   readonly auto_crop_dewarp: boolean;
   readonly normalize_size: boolean;
   readonly max_long_edge_px?: number;
+  readonly manual_rotation_degrees?: 0 | 90 | 180 | 270 | null;
+  readonly manual_crop_rect?: NormalizedCropRectDTO | null;
 }
 
 export interface CoordinateSpaceDTO {

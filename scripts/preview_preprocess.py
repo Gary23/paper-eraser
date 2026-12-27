@@ -15,12 +15,13 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from paper_eraser.adapters.preprocessing.opencv_preprocessor import (
+    _CLOCKWISE_TRANSPOSE,
     OpenCVPreprocessor,
     _apply_orientation,
 )
 from paper_eraser.domain.enums import ImageFormat
 from paper_eraser.domain.errors import InvalidImageError
-from paper_eraser.domain.models import ImagePayload, Point2D, PreprocessOptions
+from paper_eraser.domain.models import ImagePayload, NormalizedCropRect, Point2D, PreprocessOptions
 
 _FORMATS = {
     ".jpg": ImageFormat.JPEG,
@@ -124,8 +125,10 @@ def _quad_preview(
     exif_rotation = _apply_orientation(source, payload.content)
     preview = _preview(source)
     width, height = source.size
-    if (rotation - exif_rotation) % 360 == 90:
-        preview = preview.transpose(Image.Transpose.ROTATE_270)
+    angle = (rotation - exif_rotation) % 360
+    if angle:
+        preview = preview.transpose(_CLOCKWISE_TRANSPOSE[angle])
+    if angle in (90, 270):
         width, height = height, width
 
     points = [
@@ -211,6 +214,16 @@ def _positive_int(value: str) -> int:
     return number
 
 
+def _manual_crop(value: str) -> NormalizedCropRect:
+    try:
+        left, top, right, bottom = map(float, value.split(","))
+        rect = NormalizedCropRect(left, top, right, bottom)
+        rect.validate()
+    except (ValueError, InvalidImageError):
+        raise argparse.ArgumentTypeError("expected normalized left,top,right,bottom") from None
+    return rect
+
+
 def main() -> int:
     defaults = PreprocessOptions()
     parser = argparse.ArgumentParser(description=__doc__)
@@ -224,6 +237,18 @@ def main() -> int:
     parser.add_argument("--max-long-edge-px", type=_positive_int, default=defaults.max_long_edge_px)
     parser.add_argument(
         "--target-format", choices=("jpeg", "png"), default=defaults.target_format.value
+    )
+    parser.add_argument(
+        "--manual-rotation",
+        type=int,
+        choices=(0, 90, 180, 270),
+        help="Clockwise rotation after EXIF, overriding automatic text orientation",
+    )
+    parser.add_argument(
+        "--manual-crop",
+        type=_manual_crop,
+        metavar="left,top,right,bottom",
+        help="Normalized bounds in the rotated image, overriding paper detection",
     )
     args = parser.parse_args()
     input_dir: Path | None = args.input_dir
@@ -245,7 +270,10 @@ def main() -> int:
             parser.error(f"no supported images in {input_dir}")
 
     options = PreprocessOptions(
-        max_long_edge_px=args.max_long_edge_px, target_format=ImageFormat(args.target_format)
+        max_long_edge_px=args.max_long_edge_px,
+        target_format=ImageFormat(args.target_format),
+        manual_rotation_degrees=args.manual_rotation,
+        manual_crop_rect=args.manual_crop,
     )
     preprocessor = OpenCVPreprocessor()
     rows: list[str] = []
@@ -253,9 +281,13 @@ def main() -> int:
     failures: list[str] = []
     if args.synthetic:
         for name, payload in _synthetic_samples():
-            row, section = _sample_html(name, payload, preprocessor, options)
-            rows.append(row)
-            sections.append(section)
+            try:
+                row, section = _sample_html(name, payload, preprocessor, options)
+            except InvalidImageError as error:
+                failures.append(f"<li>{escape(name)} · {escape(str(error))}</li>")
+            else:
+                rows.append(row)
+                sections.append(section)
     for path in paths:
         try:
             payload = ImagePayload(path.read_bytes(), _FORMATS[path.suffix.lower()])

@@ -7,6 +7,7 @@ import subprocess
 import sys
 import unittest
 import zlib
+from dataclasses import replace
 from io import BytesIO
 from unittest.mock import patch
 
@@ -16,7 +17,13 @@ from PIL import Image, ImageDraw
 from paper_eraser.adapters import OpenCVPreprocessor
 from paper_eraser.domain.enums import ErrorCode, ImageFormat
 from paper_eraser.domain.errors import InvalidImageError
-from paper_eraser.domain.models import ImagePayload, PreprocessOptions, PreprocessResult
+from paper_eraser.domain.models import (
+    ImagePayload,
+    NormalizedCropRect,
+    Point2D,
+    PreprocessOptions,
+    PreprocessResult,
+)
 
 PNG = PreprocessOptions(target_format=ImageFormat.PNG)
 
@@ -72,6 +79,109 @@ class TestOpenCVPreprocessor(unittest.TestCase):
                 disabled = self.process(payload, PreprocessOptions(auto_orient=False))
                 self.assertEqual(disabled.coordinate_space.rotation_applied_degrees, 0)
                 self.assertEqual(disabled.image.width, 320)
+
+    def test_manual_rotation_overrides_sideways_detection_including_zero(self) -> None:
+        page = _exam().transpose(Image.Transpose.ROTATE_90)
+        payload = _payload(page)
+        with patch("paper_eraser.adapters.preprocessing.opencv_preprocessor._is_sideways") as detect:
+            for angle in (0, 90, 180, 270):
+                with self.subTest(angle=angle):
+                    result = self.process(payload, replace(PNG, manual_rotation_degrees=angle))
+                    self.assertEqual(result.coordinate_space.rotation_applied_degrees, angle)
+                    with Image.open(BytesIO(result.image.content)) as decoded:
+                        expected = page.rotate(-angle, expand=True)
+                        self.assertEqual(decoded.size, expected.size)
+                        self.assertEqual(decoded.tobytes(), expected.tobytes())
+            detect.assert_not_called()
+
+    def test_manual_rotation_follows_optional_exif(self) -> None:
+        page = _exam((320, 240))
+        page.getexif()[274] = 6
+        stream = BytesIO()
+        page.save(stream, "PNG", exif=page.getexif())
+        payload = ImagePayload(stream.getvalue(), ImageFormat.PNG)
+        for orient, total in ((True, 0), (False, 270)):
+            options = replace(PNG, auto_orient=orient, manual_rotation_degrees=270)
+            result = self.process(payload, options)
+            self.assertEqual(result.coordinate_space.rotation_applied_degrees, total)
+            with Image.open(BytesIO(result.image.content)) as decoded:
+                self.assertEqual(decoded.tobytes(), page.rotate(-total, expand=True).tobytes())
+
+    def test_manual_crop_uses_oriented_pixel_bounds_without_dewarp(self) -> None:
+        page = _exam()
+        options = replace(PNG, manual_crop_rect=NormalizedCropRect(0.1, 0.25, 0.9, 1))
+        with patch("paper_eraser.adapters.preprocessing.opencv_preprocessor._dewarp") as dewarp:
+            result = self.process(_payload(page), options)
+            dewarp.assert_not_called()
+        space = result.coordinate_space
+        self.assertTrue(space.cropped)
+        self.assertFalse(space.dewarped)
+        self.assertEqual((space.width, space.height), (400, 570))
+        self.assertEqual(space.scale_factor, 1)
+        self.assertEqual(
+            space.crop_quad,
+            (Point2D(50, 190), Point2D(450, 190), Point2D(450, 760), Point2D(50, 760)),
+        )
+        with Image.open(BytesIO(result.image.content)) as decoded:
+            self.assertEqual(decoded.tobytes(), page.crop((50, 190, 450, 760)).tobytes())
+
+    def test_manual_crop_before_long_edge_downscale(self) -> None:
+        payload = _payload(Image.new("RGB", (5000, 800), "white"))
+        options = replace(
+            PNG,
+            auto_orient=False,
+            auto_crop_dewarp=False,
+            manual_rotation_degrees=90,
+            manual_crop_rect=NormalizedCropRect(0.25, 0.1, 1, 0.5),
+            max_long_edge_px=500,
+        )
+        space = self.process(payload, options).coordinate_space
+        self.assertEqual((space.width, space.height), (150, 500))
+        self.assertEqual(space.scale_factor, 0.25)
+        self.assertEqual(
+            space.crop_quad,
+            (Point2D(200, 500), Point2D(800, 500), Point2D(800, 2500), Point2D(200, 2500)),
+        )
+
+    def test_manual_crop_preserves_one_pixel_at_half_pixel_boundaries(self) -> None:
+        options = replace(PNG, manual_crop_rect=NormalizedCropRect(0.375, 0.125, 0.625, 0.375))
+        result = self.process(_payload(Image.new("RGB", (4, 4))), options)
+        self.assertEqual((result.image.width, result.image.height), (1, 1))
+        exact_100 = replace(PNG, manual_crop_rect=NormalizedCropRect(0.135, 0.0, 0.145, 0.01))
+        result_100 = self.process(_payload(Image.new("RGB", (100, 100))), exact_100)
+        self.assertEqual((result_100.image.width, result_100.image.height), (1, 1))
+
+    def test_heif_irot_with_auto_orient_false_and_manual_rotation_tracks_total(self) -> None:
+        page = _exam((320, 240))
+        exif = Image.Exif()
+        exif[274] = 6
+        stream = BytesIO()
+        page.save(stream, "HEIF", exif=exif.tobytes())
+        result = self.process(
+            ImagePayload(stream.getvalue(), ImageFormat.HEIC),
+            replace(PNG, auto_orient=False, manual_rotation_degrees=90),
+        )
+        self.assertEqual(result.coordinate_space.rotation_applied_degrees, 180)
+        self.assertEqual((result.image.width, result.image.height), (320, 240))
+
+    def test_invalid_manual_options(self) -> None:
+        payload = _payload(Image.new("RGB", (100, 100)))
+        for angle in (-90, 45, 360, False):
+            with self.subTest(angle=angle), self.assertRaises(InvalidImageError):
+                self.process(payload, replace(PNG, manual_rotation_degrees=angle))
+        for rect in (
+            NormalizedCropRect(left=-0.1),
+            NormalizedCropRect(bottom=1.01),
+            NormalizedCropRect(top=0.6, bottom=0.5),
+            NormalizedCropRect(right=0),
+            NormalizedCropRect(left=float("nan")),
+            NormalizedCropRect(right=float("inf")),
+            NormalizedCropRect(top=False),
+            NormalizedCropRect(left=0.004, right=0.006),
+            NormalizedCropRect(bottom=0.001),
+        ):
+            with self.subTest(rect=rect), self.assertRaises(InvalidImageError):
+                self.process(payload, replace(PNG, manual_crop_rect=rect))
 
     def test_heif_exif_orientation_is_applied_exactly_once(self) -> None:
         page = _exam((320, 240))

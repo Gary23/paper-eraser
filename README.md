@@ -18,7 +18,7 @@
 
 ## 项目架构与目录说明
 
-本阶段采用 **原生 Android 固定竖屏客户端（Kotlin + Jetpack Compose + CameraX + Android Canvas/Skia + MVVM/UDF） + 后端端口/适配器（Hexagonal）代理网关 + 平台无关 TypeScript 协议/编辑器参考层** 的整体架构，围绕合合信息 TextIn 实测痛点建立独立前置预处理与手动微调兜底契约，并通过 `EraseMode` 策略注册表为 Phase 2 双模式保留扩展接缝。详细决策见 [ADR-001](docs/adr/001-phase1-erase-architecture.md) 与 [ADR-002](docs/adr/002-android-portrait-client-architecture.md)。
+本阶段采用 **原生 Android 固定竖屏客户端（Kotlin + Jetpack Compose + CameraX + Android Canvas/Skia + MVVM/UDF） + 后端端口/适配器（Hexagonal）代理网关 + 平台无关 TypeScript 协议/编辑器参考层** 的整体架构，围绕合合信息 TextIn 实测痛点建立独立前置预处理与手动微调兜底契约，并通过 `EraseMode` 策略注册表为 Phase 2 双模式保留扩展接缝。详细决策见 [ADR-001](docs/adr/001-phase1-erase-architecture.md)、[ADR-002](docs/adr/002-android-portrait-client-architecture.md) 与 [ADR-003](docs/adr/003-manual-crop-and-rotation-contract.md)。
 
 ### 客户端形态定位
 
@@ -53,7 +53,8 @@ paper-eraser/
 ├── docs/
 │   ├── adr/
 │   │   ├── 001-phase1-erase-architecture.md          # Phase 1 核心管线与六边形架构决策
-│   │   └── 002-android-portrait-client-architecture.md # 安卓固定竖屏原生客户端演进决策
+│   │   ├── 002-android-portrait-client-architecture.md # 安卓固定竖屏原生客户端演进决策
+│   │   └── 003-manual-crop-and-rotation-contract.md  # 手动裁剪选框与 90° 旋转确认契约
 │   └── kb/                           # 技术调研、实测报告与接口规范知识库
 ├── android/                          # 原生 Android 固定竖屏客户端 Phase 1 架构骨架（Kotlin/Compose）
 │   ├── README.md                     # Android 架构分层与红线说明
