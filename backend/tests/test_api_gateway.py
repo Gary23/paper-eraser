@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import base64
 import os
+import secrets
+import sqlite3
 import unittest
 from collections.abc import AsyncIterator, Iterator
 from io import BytesIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Event
 from unittest.mock import Mock, patch
 
@@ -15,13 +19,16 @@ import httpx
 import pillow_heif
 from fastapi.testclient import TestClient
 from PIL import Image
+from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 pillow_heif.register_heif_opener()
 
 from paper_eraser.adapters import InMemoryArtifactStore, NoopPreprocessor, TextInEraserProvider
+from paper_eraser.adapters.auth.sqlite_store import SqliteAuthStore
 from paper_eraser.adapters.providers import MockEraserProvider
 from paper_eraser.api import create_app
 from paper_eraser.config import AppSettings, PreprocessSettings, TextInSettings
+from paper_eraser.config.settings import DEFAULT_AUTH_DB_PATH
 from paper_eraser.domain.errors import ConfigurationError, InvalidImageError
 from paper_eraser.domain.models import ImagePayload, PreprocessOptions, PreprocessResult
 
@@ -46,6 +53,8 @@ WEBP = _make_image("WEBP", 64, 48)
 BMP = _make_image("BMP", 32, 24)
 JPEG_UPLOAD = {"file": ("paper.jpg", JPEG, "image/jpeg")}
 OFFLINE_GATEWAY_TOKEN = "offline-gateway-fixture"
+OPERATOR_HEADERS = {"X-Paper-Eraser-Token": OFFLINE_GATEWAY_TOKEN}
+OFFLINE_JWT_SECRET = secrets.token_hex(32)
 
 
 async def _unread_upload() -> AsyncIterator[bytes]:
@@ -63,6 +72,19 @@ class RecordingPreprocessor(NoopPreprocessor):
 
 
 class TestApiGateway(unittest.TestCase):
+    def setUp(self) -> None:
+        self.owned_auth_stores: list[SqliteAuthStore] = []
+
+        def test_store(path: str) -> SqliteAuthStore:
+            store = SqliteAuthStore(":memory:" if path == DEFAULT_AUTH_DB_PATH else path)
+            self.owned_auth_stores.append(store)
+            self.addCleanup(store.close)
+            return store
+
+        patch_store = patch("paper_eraser.api.app.SqliteAuthStore", side_effect=test_store)
+        patch_store.start()
+        self.addCleanup(patch_store.stop)
+
     def assert_api_error(
         self,
         response: httpx.Response,
@@ -161,9 +183,17 @@ class TestApiGateway(unittest.TestCase):
                 self.assertRaisesRegex(ConfigurationError, "GATEWAY_ACCESS_TOKEN"),
             ):
                 create_app(load_dotenv=False)
-        settings = AppSettings.from_env(
-            production | {"GATEWAY_ACCESS_TOKEN": f" {OFFLINE_GATEWAY_TOKEN} "}
-        )
+        env = production | {"GATEWAY_ACCESS_TOKEN": f" {OFFLINE_GATEWAY_TOKEN} "}
+        for raw in ("", " ", "x" * 31):
+            with (
+                self.subTest(jwt_length=len(raw)),
+                patch.dict(os.environ, env | {"AUTH_JWT_SECRET": raw}, clear=True),
+                self.assertRaisesRegex(ConfigurationError, "AUTH_JWT_SECRET"),
+            ):
+                create_app(load_dotenv=False)
+        settings = AppSettings.from_env(env | {"AUTH_JWT_SECRET": OFFLINE_JWT_SECRET})
+        self.assertEqual(settings.auth_jwt_secret, OFFLINE_JWT_SECRET)
+        self.assertNotIn(OFFLINE_JWT_SECRET, repr(settings))
         self.assertEqual(settings.gateway_access_token, OFFLINE_GATEWAY_TOKEN)
         self.assertNotIn(OFFLINE_GATEWAY_TOKEN, repr(settings))
         self.assertIn("***", repr(settings))
@@ -228,12 +258,17 @@ class TestApiGateway(unittest.TestCase):
 
     def test_gateway_token_is_redacted_from_domain_error_fields(self) -> None:
         preprocessor = NoopPreprocessor()
-        failure = InvalidImageError(f"Invalid image with {OFFLINE_GATEWAY_TOKEN}")
-        failure.provider_request_id = OFFLINE_GATEWAY_TOKEN
+        failure = InvalidImageError(
+            f"Invalid image with {OFFLINE_GATEWAY_TOKEN} and {OFFLINE_JWT_SECRET}"
+        )
+        failure.provider_request_id = OFFLINE_JWT_SECRET
         with (
             patch.object(preprocessor, "preprocess", side_effect=failure),
             TestClient(create_app(
-                AppSettings(gateway_access_token=OFFLINE_GATEWAY_TOKEN), preprocessor=preprocessor
+                AppSettings(
+                    gateway_access_token=OFFLINE_GATEWAY_TOKEN, auth_jwt_secret=OFFLINE_JWT_SECRET
+                ),
+                preprocessor=preprocessor,
             )) as client,
         ):
             response = client.post(
@@ -242,6 +277,7 @@ class TestApiGateway(unittest.TestCase):
             )
         self.assert_api_error(response, 400, "INVALID_IMAGE")
         self.assertNotIn(OFFLINE_GATEWAY_TOKEN, response.text)
+        self.assertNotIn(OFFLINE_JWT_SECRET, response.text)
         self.assertIsNone(response.json()["provider_request_id"])
 
     def test_busy_gateway_rejects_before_body_read_and_releases_slot(self) -> None:
@@ -306,10 +342,10 @@ class TestApiGateway(unittest.TestCase):
             patch("paper_eraser.api.app.anyio.CapacityLimiter", wraps=anyio.CapacityLimiter) as limit,
         ):
             create_app(load_dotenv=False)
-            limit.assert_called_once_with(1)
+            self.assertEqual(limit.call_args_list[0].args, (1,))
             limit.reset_mock()
             create_app(load_dotenv=False, preprocess_concurrency=3)
-            limit.assert_called_once_with(3)
+            self.assertEqual(limit.call_args_list[0].args, (3,))
 
     def test_preprocess_concurrency_rejects_invalid_values(self) -> None:
         for raw in ("0", "-1", "1.5", "invalid", ""):
@@ -324,6 +360,7 @@ class TestApiGateway(unittest.TestCase):
     def test_textin_without_transcoding_advertises_and_accepts_only_jpeg_png(self) -> None:
         settings = AppSettings(
             eraser_provider="textin",
+            gateway_access_token=OFFLINE_GATEWAY_TOKEN,
             textin=TextInSettings(app_id="offline-app", secret_code="offline-secret"),
         )
         store = InMemoryArtifactStore()
@@ -335,7 +372,7 @@ class TestApiGateway(unittest.TestCase):
         app = create_app(
             settings, preprocessor=NoopPreprocessor(), eraser_provider=provider, artifact_store=store
         )
-        with TestClient(app) as client:
+        with TestClient(app, headers=OPERATOR_HEADERS) as client:
             health = client.get("/api/v1/health")
             self.assertEqual(
                 health.json()["upload_constraints"]["accepted_input_formats"],
@@ -642,8 +679,13 @@ class TestApiGateway(unittest.TestCase):
 
         provider = TextInEraserProvider(settings, transport=httpx.MockTransport(respond))
         self.addCleanup(provider.close)
-        app = create_app(AppSettings(eraser_provider="textin", textin=settings), eraser_provider=provider)
-        with TestClient(app) as client:
+        app = create_app(
+            AppSettings(
+                eraser_provider="textin", textin=settings, gateway_access_token=OFFLINE_GATEWAY_TOKEN
+            ),
+            eraser_provider=provider,
+        )
+        with TestClient(app, headers=OPERATOR_HEADERS) as client:
             first = client.post("/api/v1/erase", files=JPEG_UPLOAD, data={"task_id": "dup_task_1"})
             second = client.post("/api/v1/erase", files=JPEG_UPLOAD, data={"task_id": "dup_task_1"})
             recovered = client.get("/api/v1/tasks/dup_task_1")
@@ -695,9 +737,11 @@ class TestApiGateway(unittest.TestCase):
         provider = TextInEraserProvider(settings, transport=httpx.MockTransport(respond))
         self.addCleanup(provider.close)
         app = create_app(
-            AppSettings(eraser_provider="textin", textin=settings), eraser_provider=provider
+            AppSettings(
+                eraser_provider="textin", textin=settings, gateway_access_token=OFFLINE_GATEWAY_TOKEN
+            ), eraser_provider=provider
         )
-        with TestClient(app) as client:
+        with TestClient(app, headers=OPERATOR_HEADERS) as client:
             health = client.get("/api/v1/health").json()
             self.assertEqual(health["provider_name"], "textin")
             self.assertEqual(
@@ -735,11 +779,13 @@ class TestApiGateway(unittest.TestCase):
         )
         self.addCleanup(provider.close)
         app = create_app(
-            AppSettings(eraser_provider="textin", textin=settings),
+            AppSettings(
+                eraser_provider="textin", textin=settings, gateway_access_token=OFFLINE_GATEWAY_TOKEN
+            ),
             eraser_provider=provider,
             artifact_store=store,
         )
-        with TestClient(app) as client:
+        with TestClient(app, headers=OPERATOR_HEADERS) as client:
             response = client.post("/api/v1/erase", files=JPEG_UPLOAD)
         self.assert_api_error(response, 503, "PROVIDER_INSUFFICIENT_BALANCE", retryable=False)
         self.assertEqual(store.count(), 0)
@@ -765,11 +811,13 @@ class TestApiGateway(unittest.TestCase):
         )
         self.addCleanup(provider.close)
         app = create_app(
-            AppSettings(eraser_provider="textin", textin=settings),
+            AppSettings(
+                eraser_provider="textin", textin=settings, gateway_access_token=OFFLINE_GATEWAY_TOKEN
+            ),
             eraser_provider=provider,
             artifact_store=store,
         )
-        with TestClient(app) as client:
+        with TestClient(app, headers=OPERATOR_HEADERS) as client:
             response = client.post("/api/v1/erase", files=JPEG_UPLOAD)
         self.assert_api_error(response, 502, "PROVIDER_RESPONSE_INVALID")
         self.assertEqual(store.count(), 0)
@@ -821,7 +869,10 @@ class TestApiGateway(unittest.TestCase):
     def test_configuration_and_unexpected_errors_return_safe_500_envelopes(self) -> None:
         with self.assertRaises(ConfigurationError):
             create_app(AppSettings(), preprocess_concurrency=0)
-        with TestClient(create_app(AppSettings(eraser_provider="textin"))) as client:
+        with TestClient(
+            create_app(AppSettings(eraser_provider="textin", gateway_access_token=OFFLINE_GATEWAY_TOKEN)),
+            headers=OPERATOR_HEADERS,
+        ) as client:
             response = client.post("/api/v1/erase", files=JPEG_UPLOAD)
             self.assert_api_error(response, 500, "CONFIGURATION_ERROR")
 
@@ -837,3 +888,247 @@ class TestApiGateway(unittest.TestCase):
         self.assert_api_error(response, 500, "INTERNAL_ERROR")
         self.assertNotIn("private diagnostic", response.text)
         self.assertNotIn("private diagnostic", "\n".join(logs.output))
+
+    def test_login_invite_me_and_logout_with_dual_credentials(self) -> None:
+        directory = self.enterContext(TemporaryDirectory())
+        db_path = Path(directory) / "auth.db"
+        seed_store = SqliteAuthStore(db_path)
+        self.addCleanup(seed_store.close)
+        password = secrets.token_urlsafe()
+        admin = seed_store.create_admin("owner", password)
+        _, invite_code = seed_store.create_invite("batch", 1)
+        settings = AppSettings(
+            auth_db_path=str(db_path), auth_jwt_secret=OFFLINE_JWT_SECRET,
+            gateway_access_token=OFFLINE_GATEWAY_TOKEN, api_root_path="/paper-eraser",
+        )
+        app = create_app(settings, preprocessor=NoopPreprocessor())
+        with TestClient(app) as client:
+            auth = "/paper-eraser/api/v1/auth"
+            login = client.post(f"{auth}/login", json={"username": "owner", "password": password})
+            self.assertEqual(login.status_code, 200, login.text)
+            self.assertEqual(login.headers["cache-control"], "no-store")
+            session = login.json()
+            self.assertEqual(set(session), {"access_token", "token_type", "expires_at_epoch_s", "user"})
+            self.assertEqual(session["token_type"], "bearer")
+            self.assertEqual(session["user"], {
+                "id": admin.id, "username": "owner", "role": "admin", "is_active": True,
+            })
+            jwt_headers = {"Authorization": f"Bearer {session['access_token']}"}
+            self.assertEqual(client.get(f"{auth}/me", headers=jwt_headers).json(), session["user"])
+            result = client.post("/api/v1/erase", headers=jwt_headers, files=JPEG_UPLOAD)
+            self.assertEqual(result.status_code, 200, result.text)
+            erased_id = result.json()["erased_artifact_id"]
+            self.assertEqual(client.get(f"/api/v1/artifacts/{erased_id}", headers=jwt_headers).status_code, 200)
+
+            for headers in (
+                OPERATOR_HEADERS,
+                {"Authorization": f"Bearer {OFFLINE_GATEWAY_TOKEN}"},
+            ):
+                operator = client.get(f"{auth}/me", headers=headers)
+                self.assertEqual(operator.json(), {
+                    "id": "operator", "username": "operator", "role": "admin", "is_active": True,
+                })
+                self.assertEqual(
+                    client.post(f"{auth}/logout", headers=headers).json(), {"status": "logged_out"}
+                )
+                self.assertEqual(client.get(f"{auth}/me", headers=headers).status_code, 200)
+
+            invited = client.post(f"{auth}/invite", json={
+                "invite_code": f" {invite_code.lower()} ", "device_label": "phone",
+            })
+            self.assertEqual(invited.status_code, 200, invited.text)
+            self.assertEqual(invited.json()["user"]["role"], "tester")
+            self.assert_api_error(
+                client.post(f"{auth}/invite", json={"invite_code": invite_code}),
+                401, "UNAUTHORIZED",
+            )
+            tester_login = client.post(f"{auth}/login", json={
+                "username": invited.json()["user"]["username"], "password": password,
+            })
+            wrong_password = client.post(f"{auth}/login", json={
+                "username": "owner", "password": password + " ",
+            })
+            missing_user = client.post(f"{auth}/login", json={
+                "username": "missing", "password": password,
+            })
+            self.assert_api_error(tester_login, 401, "UNAUTHORIZED")
+            self.assertEqual(tester_login.json(), wrong_password.json())
+            self.assertEqual(tester_login.json(), missing_user.json())
+            self.assertEqual(client.post(f"{auth}/register").status_code, 404)
+            self.assertEqual(client.post(f"{auth}/signup").status_code, 404)
+
+            self.assertEqual(
+                client.post(f"{auth}/logout", headers=jwt_headers).json(),
+                {"status": "logged_out"},
+            )
+            self.assert_api_error(
+                client.get(f"{auth}/me", headers=jwt_headers), 401, "UNAUTHORIZED"
+            )
+        with self.assertRaises(sqlite3.ProgrammingError):
+            self.owned_auth_stores[-1].list_users()
+        self.assertEqual(seed_store.list_users()[0].id, admin.id)
+
+    def test_task_and_artifacts_are_visible_only_to_owner_and_operator(self) -> None:
+        store = SqliteAuthStore(":memory:")
+        self.addCleanup(store.close)
+        _, invite = store.create_invite("batch", 2)
+        password = secrets.token_urlsafe()
+        store.create_admin("other-admin", password)
+        app = create_app(
+            AppSettings(auth_jwt_secret=OFFLINE_JWT_SECRET, gateway_access_token=OFFLINE_GATEWAY_TOKEN),
+            auth_store=store, preprocessor=NoopPreprocessor(),
+        )
+        with TestClient(app) as client:
+            sessions = [
+                client.post("/api/v1/auth/invite", json={"invite_code": invite}),
+                client.post("/api/v1/auth/invite", json={"invite_code": invite}),
+                client.post("/api/v1/auth/login", json={"username": "other-admin", "password": password}),
+            ]
+            for session in sessions:
+                self.assertEqual(session.status_code, 200)
+            owner, other_tester, other_admin = [
+                {"Authorization": f"Bearer {session.json()['access_token']}"}
+                for session in sessions
+            ]
+            result = client.post("/api/v1/erase", files=JPEG_UPLOAD, headers=owner)
+            self.assertEqual(result.status_code, 200)
+            task = result.json()
+            resources = [(f"/api/v1/tasks/{task['task_id']}", "TASK_NOT_FOUND")]
+            resources.extend(
+                (f"/api/v1/artifacts/{task[f'{category}_artifact_id']}", "ARTIFACT_NOT_FOUND")
+                for category in ("original", "preprocessed", "erased")
+            )
+            for path, error in resources:
+                with self.subTest(path=path):
+                    self.assertEqual(client.get(path, headers=owner).status_code, 200)
+                    self.assertEqual(client.get(path, headers=OPERATOR_HEADERS).status_code, 200)
+                    for headers in (other_tester, other_admin):
+                        self.assert_api_error(client.get(path, headers=headers), 404, error)
+
+    def test_auth_rate_limiter_honors_forwarded_ips_only_from_trusted_peers(self) -> None:
+        app = create_app(AppSettings(auth_rate_limit_max_attempts=1))
+        dockerfile = Path(__file__).resolve().parents[2] / "Dockerfile"
+        trusted_ips = dockerfile.read_text().split("UVICORN_FORWARDED_ALLOW_IPS=", 1)[1].split()[0]
+        app.add_middleware(ProxyHeadersMiddleware, trusted_hosts=trusted_ips)
+
+        async def exercise() -> None:
+            for peer, expected in (("172.20.0.5", 503), ("198.51.100.5", 429)):
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app, client=(peer, 1234)),
+                    base_url="http://testserver",
+                ) as client:
+                    path = "/api/v1/auth/invite"
+                    first = await client.post(path, json={"invite_code": "invalid"}, headers={"X-Forwarded-For": "192.0.2.1"})
+                    self.assertEqual(first.status_code, 503)
+                    second = await client.post(path, json={"invite_code": "invalid"}, headers={"X-Forwarded-For": "192.0.2.2"})
+                    self.assertEqual(second.status_code, expected)
+
+        anyio.run(exercise)
+
+    def test_me_and_logout_reject_oversized_bodies(self) -> None:
+        app = create_app(AppSettings(gateway_access_token=OFFLINE_GATEWAY_TOKEN))
+
+        async def oversized() -> AsyncIterator[bytes]:
+            yield b"a" * (16 * 1024)
+            yield b"b"
+
+        async def exercise() -> None:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://testserver",
+            ) as client:
+                client.headers.update(OPERATOR_HEADERS)
+                for method, action in (("GET", "me"), ("POST", "logout")):
+                    path = f"/api/v1/auth/{action}"
+                    self.assert_api_error(await client.request(
+                        method, path, headers={"Content-Length": "16385"}, content=_unread_upload(),
+                    ), 413, "REQUEST_TOO_LARGE")
+                    self.assert_api_error(await client.request(
+                        method, path, content=oversized(),
+                    ), 413, "REQUEST_TOO_LARGE")
+                    self.assertEqual((await client.request(method, path)).status_code, 200)
+
+        anyio.run(exercise)
+
+    def test_invalid_and_revoked_jwt_rejected_before_upload_body_read(self) -> None:
+        store = SqliteAuthStore(":memory:")
+        self.addCleanup(store.close)
+        settings = AppSettings(auth_jwt_secret=OFFLINE_JWT_SECRET)
+        app = create_app(settings, auth_store=store, preprocessor=NoopPreprocessor())
+        _, code = store.create_invite("batch", 1)
+
+        async def exercise() -> None:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+            ) as client:
+                session = await client.post("/api/v1/auth/invite", json={"invite_code": code})
+                token = session.json()["access_token"]
+                self.assert_api_error(await client.post(
+                    "/api/v1/erase", headers={"Authorization": f"Bearer {token}x"},
+                    content=_unread_upload(),
+                ), 401, "UNAUTHORIZED")
+                jwt_headers = {"Authorization": f"Bearer {token}"}
+                self.assertEqual((await client.post("/api/v1/auth/logout", headers=jwt_headers)).status_code, 200)
+                self.assert_api_error(await client.post(
+                    "/api/v1/erase", headers=jwt_headers, content=_unread_upload(),
+                ), 401, "UNAUTHORIZED")
+
+        anyio.run(exercise)
+
+    def test_auth_body_is_bounded_and_rate_limit_applies_before_body_or_store(self) -> None:
+        store = SqliteAuthStore(":memory:")
+        self.addCleanup(store.close)
+        app = create_app(
+            AppSettings(auth_jwt_secret=OFFLINE_JWT_SECRET, auth_rate_limit_max_attempts=2),
+            auth_store=store, preprocessor=NoopPreprocessor(),
+        )
+
+        async def oversized() -> AsyncIterator[bytes]:
+            yield b"a" * (12 * 1024)
+            yield b"b" * (5 * 1024)
+
+        async def exercise() -> None:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+            ) as client:
+                self.assert_api_error(
+                    await client.post("/api/v1/auth/login", content=oversized()),
+                    413, "REQUEST_TOO_LARGE",
+                )
+                self.assert_api_error(
+                    await client.post("/api/v1/auth/invite", headers={"Content-Length": "16385"},
+                                      content=_unread_upload()),
+                    413, "REQUEST_TOO_LARGE",
+                )
+                limited = await client.post(
+                    "/api/v1/auth/login", headers={"X-Forwarded-For": "192.0.2.1"},
+                    content=_unread_upload(),
+                )
+                self.assert_api_error(limited, 429, "RATE_LIMITED", retryable=True)
+                self.assertGreater(int(limited.headers["retry-after"]), 0)
+
+        with (
+            patch.object(store, "authenticate_password") as authenticate,
+            patch.object(store, "redeem_invite_code") as redeem,
+        ):
+            anyio.run(exercise)
+            authenticate.assert_not_called()
+            redeem.assert_not_called()
+
+    def test_unconfigured_mock_accepts_business_requests_but_auth_stays_protected(self) -> None:
+        with TestClient(create_app(AppSettings())) as client:
+            self.assert_api_error(client.get("/api/v1/auth/me"), 401, "UNAUTHORIZED")
+            self.assert_api_error(client.post("/api/v1/auth/logout"), 401, "UNAUTHORIZED")
+            self.assertEqual(client.post("/api/v1/erase", files=JPEG_UPLOAD).status_code, 200)
+            self.assertEqual(client.post("/api/v1/auth/invite", json={"invite_code": "invalid"}).status_code, 503)
+
+    def test_auth_settings_reject_invalid_numeric_bounds(self) -> None:
+        defaults = AppSettings.from_env({})
+        self.assertEqual(defaults.auth_db_path, DEFAULT_AUTH_DB_PATH)
+        self.assertEqual(defaults.auth_token_ttl_seconds, 604800)
+        for key, value in (
+            ("AUTH_TOKEN_TTL_SECONDS", "59"),
+            ("AUTH_RATE_LIMIT_MAX_ATTEMPTS", "0"),
+            ("AUTH_RATE_LIMIT_WINDOW_SECONDS", "nan"),
+        ):
+            with self.subTest(key=key), self.assertRaisesRegex(ConfigurationError, key):
+                AppSettings.from_env({key: value})

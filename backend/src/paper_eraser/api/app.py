@@ -3,20 +3,18 @@
 from __future__ import annotations
 
 import functools
-import hmac
 import json
 import logging
 import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import replace
-from typing import Any
+from typing import Any, cast
 
 import anyio
-from fastapi import APIRouter, FastAPI, Request, Security
+from fastapi import APIRouter, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
-from fastapi.security import APIKeyHeader, HTTPBearer
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
 from starlette.datastructures import UploadFile as StarletteUploadFile
@@ -24,10 +22,22 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.formparsers import MultiPartException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from paper_eraser.adapters.auth.rate_limiter import AuthRateLimiter
+from paper_eraser.adapters.auth.sqlite_store import SqliteAuthStore
 from paper_eraser.adapters.preprocessing import NoopPreprocessor
 from paper_eraser.adapters.preprocessing.image_probe import probe_image_dimensions
 from paper_eraser.adapters.providers import MockEraserProvider, TextInEraserProvider
 from paper_eraser.adapters.storage import InMemoryArtifactStore, InMemoryTaskResultStore
+from paper_eraser.api.auth import (
+    AUTH_INVITE,
+    AUTH_LOGIN,
+    AUTH_LOGOUT,
+    AUTH_ME,
+    GATEWAY_SECURITY,
+    AuthPrincipal,
+    build_auth_router,
+    resolve_principal,
+)
 from paper_eraser.api.routes import (
     ROUTE_ARTIFACTS,
     ROUTE_ERASE,
@@ -51,6 +61,7 @@ from paper_eraser.domain.models import (
 )
 from paper_eraser.pipeline import ErasePipeline
 from paper_eraser.ports import ArtifactStore, EraserProvider, ImagePreprocessor, TaskResultStore
+from paper_eraser.ports.auth_store import AuthStore
 
 logger = logging.getLogger(__name__)
 
@@ -58,7 +69,7 @@ _UPLOAD_CHUNK_BYTES = 64 * 1024
 _MULTIPART_OVERHEAD_BYTES = 256 * 1024
 _MAX_MULTIPART_FILES = 1
 _MAX_MULTIPART_FIELDS = 10
-_TOKEN_HEADER = "X-Paper-Eraser-Token"
+_AUTH_MAX_BODY_BYTES = 16 * 1024
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _TRUE_BOOLS = {"1", "true", "yes", "on"}
 _FALSE_BOOLS = {"0", "false", "no", "off"}
@@ -78,6 +89,7 @@ _HEIF_BRANDS = {
 
 _ERROR_RESPONSES = {
     ErrorCode.INVALID_IMAGE: (400, "Invalid or unsupported image upload."),
+    ErrorCode.UNAUTHORIZED: (401, "Missing or invalid credentials."),
     ErrorCode.IMAGE_TOO_LARGE: (413, "Image exceeds the upload limit."),
     ErrorCode.UNSUPPORTED_MODE: (400, "Erase mode is unsupported."),
     ErrorCode.PREPROCESSING_FAILED: (400, "Image preprocessing failed."),
@@ -98,7 +110,7 @@ class _RequestBodyTooLargeError(Exception):
 
 
 class _GatewayGuardMiddleware:
-    """Enforce upload body limits before multipart parsing and sanitize unexpected errors."""
+    """Authenticate protected requests and limit request bodies before parsing."""
 
     def __init__(
         self,
@@ -106,22 +118,49 @@ class _GatewayGuardMiddleware:
         *,
         max_body_bytes: int,
         max_in_flight_erases: int,
-        access_token: str,
-        root_path: str,
+        settings: AppSettings,
+        auth_store: AuthStore,
+        protect_business_routes: bool,
     ) -> None:
         self.app = app
         self._max_body_bytes = max_body_bytes
         self._erase_slots = anyio.CapacityLimiter(max_in_flight_erases)
-        self._access_token = access_token.encode()
-        self._root_path = root_path
-
-    def _authorized(self, headers: Headers) -> bool:
-        scheme, _, bearer = headers.get("authorization", "").partition(" ")
-        api_key = headers.get(_TOKEN_HEADER, "")
-        return hmac.compare_digest(api_key.encode("latin-1"), self._access_token) or (
-            scheme.lower() == "bearer"
-            and hmac.compare_digest(bearer.strip().encode("latin-1"), self._access_token)
+        self._access_token = settings.gateway_access_token.encode()
+        self._jwt_secret = settings.auth_jwt_secret
+        self._auth_store = auth_store
+        self._protect_business_routes = protect_business_routes
+        self._root_path = settings.api_root_path
+        self._auth_limiter = AuthRateLimiter(
+            settings.auth_rate_limit_max_attempts, settings.auth_rate_limit_window_seconds
         )
+
+    async def _check_auth(self, scope: Scope, path: str, auth_entry: bool) -> JSONResponse | None:
+        if auth_entry:
+            # Uvicorn resolves the client address only for configured proxy peers.
+            client = scope.get("client")
+            retry_after = self._auth_limiter.check(client[0] if client else "")
+            if retry_after is not None:
+                return _api_error_response(
+                    429, ErrorCode.RATE_LIMITED.value,
+                    "Too many authentication attempts. Please retry later.",
+                    retryable=True, headers={"Retry-After": str(retry_after)},
+                )
+
+        business_route = path == ROUTE_ERASE or path.startswith(
+            (f"{ROUTE_TASKS}/", f"{ROUTE_ARTIFACTS}/")
+        )
+        if path in {AUTH_ME, AUTH_LOGOUT} or (business_route and self._protect_business_routes):
+            principal = await run_in_threadpool(
+                resolve_principal, Headers(scope=scope), self._access_token,
+                self._jwt_secret, self._auth_store,
+            )
+            if principal is None:
+                return _api_error_response(
+                    401, ErrorCode.UNAUTHORIZED.value, "Missing or invalid credentials.",
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+            scope.setdefault("state", {})["auth_principal"] = principal
+        return None
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -133,41 +172,26 @@ class _GatewayGuardMiddleware:
         scope["root_path"] = root_path
         if root_path and path.startswith(root_path + "/"):
             path = path[len(root_path):]
-        if self._access_token and (
-            path == ROUTE_ERASE or path.startswith((f"{ROUTE_TASKS}/", f"{ROUTE_ARTIFACTS}/"))
-        ) and not self._authorized(Headers(scope=scope)):
-            response = _api_error_response(
-                401, "UNAUTHORIZED", "Missing or invalid gateway access token.",
-                headers={"WWW-Authenticate": "Bearer"},
-            )
-            await response(scope, receive, send)
-            return
-
-        enforce_limit = scope["method"] == "POST" and path == ROUTE_ERASE
-        if enforce_limit:
-            content_length = _parse_content_length(scope.get("headers", []))
-            if content_length is not None and content_length < 0:
-                response = _api_error_response(
-                    400, ErrorCode.INVALID_IMAGE.value, "Invalid Content-Length."
-                )
-                await response(scope, receive, send)
-                return
-            if content_length is not None and content_length > self._max_body_bytes:
-                response = _api_error_response(
-                    413, ErrorCode.IMAGE_TOO_LARGE.value, "Image exceeds the upload limit."
-                )
-                await response(scope, receive, send)
-                return
-
+        is_post = scope["method"] == "POST"
+        auth_entry = is_post and path in {AUTH_LOGIN, AUTH_INVITE}
+        auth_route = auth_entry or path in {AUTH_ME, AUTH_LOGOUT}
+        erase_upload = is_post and path == ROUTE_ERASE
+        body_limit = self._max_body_bytes if erase_upload else _AUTH_MAX_BODY_BYTES
+        limit_code, limit_message = (
+            (ErrorCode.IMAGE_TOO_LARGE, "Image exceeds the upload limit.")
+            if erase_upload else
+            (ErrorCode.REQUEST_TOO_LARGE, "Authentication request exceeds the body limit.")
+        )
         received_bytes = 0
         response_started = False
+        has_erase_slot = False
 
         async def limited_receive() -> Message:
             nonlocal received_bytes
             message = await receive()
-            if enforce_limit and message["type"] == "http.request":
+            if (erase_upload or auth_route) and message["type"] == "http.request":
                 received_bytes += len(message.get("body", b""))
-                if received_bytes > self._max_body_bytes:
+                if received_bytes > body_limit:
                     raise _RequestBodyTooLargeError()
             return message
 
@@ -177,27 +201,52 @@ class _GatewayGuardMiddleware:
                 response_started = True
             await send(message)
 
-        if enforce_limit:
-            try:
-                self._erase_slots.acquire_nowait()
-            except anyio.WouldBlock:
-                response = _api_error_response(
-                    503, ErrorCode.PROVIDER_TRANSIENT_ERROR.value,
-                    "Erase gateway is busy; please retry.",
-                    retryable=True, headers={"Retry-After": "3"},
-                )
-                await response(scope, receive, send)
-                return
-
         try:
-            await self.app(scope, limited_receive, tracked_send)
+            rejection = await self._check_auth(scope, path, auth_entry)
+            if rejection is not None:
+                await rejection(scope, receive, send)
+                return
+            if erase_upload or auth_route:
+                content_length = _parse_content_length(scope.get("headers", []))
+                if content_length is not None and content_length < 0:
+                    code = ErrorCode.INVALID_AUTH_REQUEST if auth_route else ErrorCode.INVALID_IMAGE
+                    response = _api_error_response(400, code.value, "Invalid Content-Length.")
+                    await response(scope, receive, send)
+                    return
+                if content_length is not None and content_length > body_limit:
+                    raise _RequestBodyTooLargeError()
+
+            if erase_upload:
+                try:
+                    self._erase_slots.acquire_nowait()
+                    has_erase_slot = True
+                except anyio.WouldBlock:
+                    response = _api_error_response(
+                        503, ErrorCode.PROVIDER_TRANSIENT_ERROR.value,
+                        "Erase gateway is busy; please retry.",
+                        retryable=True, headers={"Retry-After": "3"},
+                    )
+                    await response(scope, receive, send)
+                    return
+
+            if auth_route:
+                # Enforce the limit even on auth routes whose handler never reads a body.
+                body: bytes | None = await Request(scope, limited_receive).body()
+
+                async def replay_auth_body() -> Message:
+                    nonlocal body
+                    if body is None:
+                        return await receive()
+                    message: Message = {"type": "http.request", "body": body, "more_body": False}
+                    body = None
+                    return message
+
+                await self.app(scope, replay_auth_body, tracked_send)
+            else:
+                await self.app(scope, limited_receive, tracked_send)
         except _RequestBodyTooLargeError:
             if not response_started:
-                response = _api_error_response(
-                    413,
-                    ErrorCode.IMAGE_TOO_LARGE.value,
-                    "Image exceeds the upload limit.",
-                )
+                response = _api_error_response(413, limit_code.value, limit_message)
                 await response(scope, receive, send)
         except Exception:  # noqa: BLE001 - Sanitize all unexpected errors at the HTTP boundary.
             logger.error("Unexpected erase gateway error.")
@@ -207,7 +256,7 @@ class _GatewayGuardMiddleware:
                 )
                 await response(scope, receive, send)
         finally:
-            if enforce_limit:
+            if has_erase_slot:
                 self._erase_slots.release()
 
 
@@ -404,6 +453,10 @@ def _validate_task_id(raw: Any) -> str | None:
     return task_id
 
 
+def _request_principal(request: Request) -> AuthPrincipal | None:
+    return cast(AuthPrincipal | None, getattr(request.state, "auth_principal", None))
+
+
 def _build_router(
     controller: EraseGatewayController,
     *,
@@ -414,10 +467,7 @@ def _build_router(
 ) -> APIRouter:
     router = APIRouter()
     # The middleware enforces auth before any parsing. These dependencies describe it in OpenAPI.
-    security = [
-        Security(APIKeyHeader(name=_TOKEN_HEADER, auto_error=False)),
-        Security(HTTPBearer(auto_error=False)),
-    ] if token_required else []
+    security = GATEWAY_SECURITY if token_required else []
 
     @router.get(ROUTE_HEALTH)
     def get_health() -> HealthStatusDTO:
@@ -467,6 +517,7 @@ def _build_router(
             content,
             accepted_formats=constraints.accepted_input_formats,
         )
+        principal = _request_principal(request)
         call = functools.partial(
             controller.submit_erase,
             content=content,
@@ -474,6 +525,7 @@ def _build_router(
             filename=raw_file.filename,
             mode=erase_mode,
             task_id=task_id,
+            owner_user_id=principal.user.id if principal is not None else None,
             preprocess_options=replace(
                 options,
                 auto_orient=auto_orient,
@@ -487,15 +539,25 @@ def _build_router(
         return await anyio.to_thread.run_sync(call, limiter=preprocess_limiter)
 
     @router.get(f"{ROUTE_TASKS}/{{task_id}}", dependencies=security)
-    def get_task(task_id: str) -> EraseResponseDTO:
+    def get_task(task_id: str, request: Request) -> EraseResponseDTO:
         validated = _validate_task_id(task_id)
         if validated is None:
             raise InvalidImageError("Invalid task_id format.")
-        return controller.get_task(validated)
+        principal = _request_principal(request)
+        return controller.get_task(
+            validated,
+            owner_user_id=principal.user.id if principal is not None else None,
+            allow_cross_owner=principal is not None and principal.is_operator,
+        )
 
     @router.get(f"{ROUTE_ARTIFACTS}/{{artifact_id}}", response_class=Response, dependencies=security)
-    def get_artifact(artifact_id: str) -> Response:
-        image = controller.get_artifact(artifact_id)
+    def get_artifact(artifact_id: str, request: Request) -> Response:
+        principal = _request_principal(request)
+        image = controller.get_artifact(
+            artifact_id,
+            owner_user_id=principal.user.id if principal is not None else None,
+            allow_cross_owner=principal is not None and principal.is_operator,
+        )
         return Response(
             content=image.content,
             media_type=image.image_format.mime_type,
@@ -512,17 +574,25 @@ def _register_error_handlers(app: FastAPI, settings: AppSettings) -> None:
         if isinstance(exc, InvalidImageError):
             message = exc.message
         request_id = exc.provider_request_id
-        for credential in (settings.textin.app_id, settings.textin.secret_code,
-                           settings.gateway_access_token):
+        for credential in (
+            settings.textin.app_id, settings.textin.secret_code,
+            settings.gateway_access_token, settings.auth_jwt_secret,
+        ):
             if credential:
                 message = message.replace(credential, "***")
                 if request_id and credential in request_id:
                     request_id = None
         error = ApiErrorDTO(exc.code.value, message, exc.retryable, request_id)
-        return JSONResponse(error.to_dict(), status_code=status)
+        headers = {"WWW-Authenticate": "Bearer"} if status == 401 else None
+        return JSONResponse(error.to_dict(), status_code=status, headers=headers)
 
     @app.exception_handler(RequestValidationError)
     async def handle_invalid_form(_request: Request, _exc: RequestValidationError) -> JSONResponse:
+        route = _request.scope.get("route")
+        if getattr(route, "path", None) in {AUTH_LOGIN, AUTH_INVITE}:
+            return _api_error_response(
+                400, ErrorCode.INVALID_AUTH_REQUEST.value, "Invalid authentication request."
+            )
         return _api_error_response(400, ErrorCode.INVALID_IMAGE.value, "Invalid upload form.")
 
     @app.exception_handler(StarletteHTTPException)
@@ -553,6 +623,7 @@ def create_app(
     eraser_provider: EraserProvider | None = None,
     artifact_store: ArtifactStore | None = None,
     task_store: TaskResultStore | None = None,
+    auth_store: AuthStore | None = None,
     load_dotenv: bool = True,
     preprocess_concurrency: int | None = None,
 ) -> FastAPI:
@@ -613,13 +684,24 @@ def create_app(
     )
     preprocess_limiter = anyio.CapacityLimiter(preprocess_concurrency)
 
+    owned_auth_store: SqliteAuthStore | None = None
+    if auth_store is None:
+        owned_auth_store = auth_store = SqliteAuthStore(settings.auth_db_path)
+    protect_business_routes = bool(settings.gateway_access_token or settings.auth_jwt_secret) or (
+        settings.app_env.strip().lower() == "production" or settings.eraser_provider != "mock"
+    )
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         try:
             yield
         finally:
-            if owned_provider is not None:
-                await run_in_threadpool(owned_provider.close)
+            try:
+                if owned_provider is not None:
+                    await run_in_threadpool(owned_provider.close)
+            finally:
+                if owned_auth_store is not None:
+                    await run_in_threadpool(owned_auth_store.close)
 
     app = FastAPI(
         title="Paper Eraser", lifespan=lifespan,
@@ -631,15 +713,17 @@ def create_app(
             options=settings.preprocess.to_options(),
             constraints=constraints,
             preprocess_limiter=preprocess_limiter,
-            token_required=bool(settings.gateway_access_token),
+            token_required=protect_business_routes,
         )
     )
+    app.include_router(build_auth_router(settings, auth_store))
     _register_error_handlers(app, settings)
     app.add_middleware(
         _GatewayGuardMiddleware,
         max_body_bytes=constraints.max_upload_bytes + _MULTIPART_OVERHEAD_BYTES,
         max_in_flight_erases=settings.max_in_flight_erases or preprocess_concurrency,
-        access_token=settings.gateway_access_token,
-        root_path=settings.api_root_path,
+        settings=settings,
+        auth_store=auth_store,
+        protect_business_routes=protect_business_routes,
     )
     return app

@@ -10,9 +10,11 @@ services:
         PIP_INDEX_URL: ${PIP_INDEX_URL:-https://mirrors.aliyun.com/pypi/simple/}
     container_name: paper-eraser-api
     restart: unless-stopped
+    # deploy/.env can override the image default UVICORN_FORWARDED_ALLOW_IPS.
     env_file: [".env"]
     ports: ["127.0.0.1:8000:8000"]
     networks: ["app_default"]
+    volumes: ["paper_eraser_data:/app/data"]
     mem_limit: 768m
     cpus: "1.5"
     init: true
@@ -22,3 +24,6 @@ services:
 networks:
   app_default:
     external: true
+
+volumes:
+  paper_eraser_data:

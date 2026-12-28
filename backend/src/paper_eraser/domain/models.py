@@ -167,6 +167,7 @@ class EraseTaskRequest:
     mode: EraseMode = EraseMode.RAW_ERASE
     preprocess_options: PreprocessOptions = field(default_factory=PreprocessOptions)
     task_id: str | None = None
+    owner_user_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,3 +192,4 @@ class EraseTaskResult:
     provider_duration_ms: int
     total_duration_ms: int
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    owner_user_id: str | None = None

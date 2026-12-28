@@ -69,8 +69,9 @@ SSH Debug Tunnel (optional):
 容器内 Uvicorn **必须且只能**以单 Worker 模式启动：
 
 ```bash
-uvicorn paper_eraser.api.app:create_app --factory \
-  --host 0.0.0.0 --port 8000 --workers 1 --proxy-headers --forwarded-allow-ips=*
+UVICORN_FORWARDED_ALLOW_IPS=127.0.0.1,172.16.0.0/12 \
+  uvicorn paper_eraser.api.app:create_app --factory \
+  --host 0.0.0.0 --port 8000 --workers 1 --proxy-headers
 ```
 
 强制 `--workers 1` 由两项硬约束共同决定：

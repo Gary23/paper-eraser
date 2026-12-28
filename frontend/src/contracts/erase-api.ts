@@ -17,6 +17,32 @@ export type NormalizedOutputImageFormat = 'jpeg' | 'png';
 
 export type BrushToolKind = 'manual_erase' | 'restore_original';
 
+export type AuthRole = 'admin' | 'tester';
+
+export interface AuthUserDTO {
+  readonly id: string;
+  readonly username: string;
+  readonly role: AuthRole;
+  readonly is_active: boolean;
+}
+
+export interface AuthSessionDTO {
+  readonly access_token: string;
+  readonly token_type: 'bearer';
+  readonly expires_at_epoch_s: number;
+  readonly user: AuthUserDTO;
+}
+
+export interface LoginRequestDTO {
+  readonly username: string;
+  readonly password: string;
+}
+
+export interface InviteLoginRequestDTO {
+  readonly invite_code: string;
+  readonly device_label?: string | null;
+}
+
 export interface ClientUploadConstraintsDTO {
   readonly max_upload_bytes: number;
   readonly recommended_max_long_edge_px: number;

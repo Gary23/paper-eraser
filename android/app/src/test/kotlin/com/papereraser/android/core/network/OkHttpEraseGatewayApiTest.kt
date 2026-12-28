@@ -3,6 +3,8 @@ package com.papereraser.android.core.network
 import com.papereraser.android.core.config.GatewaySettings
 import com.papereraser.android.core.model.ApiErrorDto
 import com.papereraser.android.core.model.ImageFormat
+import com.papereraser.android.core.model.InviteLoginRequestDto
+import com.papereraser.android.core.model.LoginRequestDto
 import com.papereraser.android.core.model.NormalizedCropRectDto
 import com.papereraser.android.core.model.PreprocessOptionsDto
 import java.util.UUID
@@ -21,6 +23,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import org.json.JSONObject
 
 class OkHttpEraseGatewayApiTest {
     private val gateway = MockWebServer()
@@ -51,6 +54,84 @@ class OkHttpEraseGatewayApiTest {
         assertEquals("GET", request.method)
         assertEquals("/paper-eraser/api/v1/health", request.path)
         assertNull(request.getHeader(HEADER))
+    }
+
+    @Test
+    fun authEndpointsUseJsonAndOnlyMeAndLogoutCarryBearer() = runTest {
+        val session = authFixture()
+        val scoped = api.withSessionBearer(session.accessToken)
+        val input = UUID.randomUUID().toString()
+        val json = authSessionJson(session)
+        repeat(2) { gateway.enqueue(MockResponse().setBody(json.toString())) }
+        gateway.enqueue(MockResponse().setBody(json.getJSONObject("user").toString()))
+        gateway.enqueue(MockResponse().setBody("""{"status":"logged_out"}"""))
+        gateway.enqueue(MockResponse().setBody(GatewayJsonCodec.encode(healthFixture())))
+
+        assertEquals(GatewayResult.Success(session), scoped.loginWithPassword(LoginRequestDto("admin", input)))
+        val login = gateway.nextRequest().assertRoute("POST", "auth/login")
+        assertEquals(input, JSONObject(login.body.readUtf8()).getString("password"))
+        assertTrue(login.getHeader("Content-Type")!!.startsWith("application/json"))
+        assertEquals(GatewayResult.Success(session), scoped.loginWithInviteCode(InviteLoginRequestDto(input, "Tablet")))
+        val invite = gateway.nextRequest().assertRoute("POST", "auth/invite")
+        val inviteJson = JSONObject(invite.body.readUtf8())
+        assertEquals(input, inviteJson.getString("invite_code"))
+        assertEquals("Tablet", inviteJson.getString("device_label"))
+        assertEquals(GatewayResult.Success(session.user), scoped.fetchCurrentUser())
+        gateway.nextRequest().assertRoute("GET", "auth/me", session.accessToken)
+        assertEquals(GatewayResult.Success(Unit), scoped.logout())
+        gateway.nextRequest().assertRoute("POST", "auth/logout", session.accessToken)
+        assertTrue(scoped.checkHealth() is GatewayResult.Success)
+        gateway.nextRequest().assertRoute("GET", "health")
+    }
+
+    @Test
+    fun bearerTakesPriorityOnProtectedRoutesAndCanBeRemoved() = runTest {
+        val bearer = UUID.randomUUID().toString()
+        val scoped = api.withSessionBearer(bearer)
+        val payload = PreparedUploadPayload(byteArrayOf(1), ImageFormat.JPEG, "exam.jpg", 600, 900)
+        repeat(2) { gateway.enqueue(MockResponse().setBody(GatewayJsonCodec.encode(eraseFixture()))) }
+        repeat(2) { gateway.enqueue(MockResponse().setBody("image")) }
+        assertTrue(scoped.submitErase(SubmitEraseRequest(payload)) is GatewayResult.Success)
+        gateway.nextRequest().assertRoute("POST", "erase", bearer)
+        assertTrue(scoped.getTaskResult("task-1") is GatewayResult.Success)
+        gateway.nextRequest().assertRoute("GET", "tasks/task-1", bearer)
+        assertTrue(scoped.downloadArtifact("/api/v1/artifacts/erased") is GatewayResult.Success)
+        gateway.nextRequest().assertRoute("GET", "artifacts/erased", bearer)
+        assertTrue(scoped.withSessionBearer(null).downloadArtifact("/api/v1/artifacts/erased") is GatewayResult.Success)
+        val fallback = gateway.nextRequest()
+        assertNull(fallback.getHeader("Authorization"))
+        assertEquals(credential, fallback.getHeader(HEADER))
+    }
+
+    @Test
+    fun bearerRedirectsStayWithinGatewayPathAndOrigin() = runTest {
+        val bearer = UUID.randomUUID().toString()
+        val scoped = api.withSessionBearer(bearer)
+        val target = "/paper-eraser/api/v1/artifacts/final"
+        val redirects = listOf(
+            target to bearer,
+            "/paper-eraser/api/v1/health" to null,
+            "/other/api/v1/artifacts/final" to null,
+            otherOrigin.url(target).toString() to null,
+        )
+        for ((location, expected) in redirects) {
+            val destination = if (location.startsWith("/")) gateway else otherOrigin
+            gateway.enqueue(MockResponse().setResponseCode(302).setHeader("Location", location))
+            destination.enqueue(MockResponse().setBody("image"))
+            assertTrue(scoped.downloadArtifact("/api/v1/artifacts/redirect") is GatewayResult.Success)
+            gateway.nextRequest().assertRoute("GET", "artifacts/redirect", bearer)
+            val redirected = destination.nextRequest()
+            assertEquals(expected?.let { "Bearer $it" }, redirected.getHeader("Authorization"))
+            assertNull(redirected.getHeader(HEADER))
+        }
+
+        gateway.enqueue(MockResponse().setResponseCode(302).setHeader("Location", "/outside"))
+        gateway.enqueue(MockResponse().setResponseCode(302).setHeader("Location", target))
+        gateway.enqueue(MockResponse().setBody("image"))
+        assertTrue(scoped.downloadArtifact("/api/v1/artifacts/redirect") is GatewayResult.Success)
+        gateway.nextRequest().assertRoute("GET", "artifacts/redirect", bearer)
+        assertNull(gateway.nextRequest().getHeader("Authorization"))
+        gateway.nextRequest().assertRoute("GET", "artifacts/final")
     }
 
     @Test
@@ -201,6 +282,14 @@ class OkHttpEraseGatewayApiTest {
     }
 
     private fun MockWebServer.nextRequest(): RecordedRequest = checkNotNull(takeRequest(3, TimeUnit.SECONDS))
+
+    private fun RecordedRequest.assertRoute(verb: String, route: String, bearer: String? = null): RecordedRequest {
+        assertEquals(verb, method)
+        assertEquals("/paper-eraser/api/v1/$route", path)
+        assertEquals(bearer?.let { "Bearer $it" }, getHeader("Authorization"))
+        assertNull(getHeader(HEADER))
+        return this
+    }
 
     private companion object {
         const val HEADER = "X-Paper-Eraser-Token"

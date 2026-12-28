@@ -1,6 +1,9 @@
 package com.papereraser.android.core.network
 
 import com.papereraser.android.core.model.ApiErrorDto
+import com.papereraser.android.core.model.AuthRole
+import com.papereraser.android.core.model.AuthSessionDto
+import com.papereraser.android.core.model.AuthUserDto
 import com.papereraser.android.core.model.BrushToolKind
 import com.papereraser.android.core.model.ClientUploadConstraintsDto
 import com.papereraser.android.core.model.CoordinateSpaceDto
@@ -9,6 +12,8 @@ import com.papereraser.android.core.model.EraseResponseDto
 import com.papereraser.android.core.model.EraseTimingsDto
 import com.papereraser.android.core.model.HealthStatusDto
 import com.papereraser.android.core.model.ImageFormat
+import com.papereraser.android.core.model.InviteLoginRequestDto
+import com.papereraser.android.core.model.LoginRequestDto
 import com.papereraser.android.core.model.ManualFallbackDto
 import com.papereraser.android.core.model.NormalizedCropRectDto
 import com.papereraser.android.core.model.PreprocessOptionsDto
@@ -18,6 +23,36 @@ import org.json.JSONException
 import org.json.JSONObject
 
 object GatewayJsonCodec {
+    fun encodeLoginRequest(dto: LoginRequestDto): String = JSONObject()
+        .put("username", dto.username)
+        .put("password", dto.password)
+        .toString()
+
+    fun encodeInviteLoginRequest(dto: InviteLoginRequestDto): String = JSONObject()
+        .put("invite_code", dto.inviteCode)
+        .put("device_label", dto.deviceLabel ?: JSONObject.NULL)
+        .toString()
+
+    fun decodeAuthSession(json: String): AuthSessionDto = JSONObject(json).run {
+        val bearer = getString("access_token")
+        val type = getString("token_type")
+        if (type != "bearer" || bearer.isEmpty() || !bearer.all { it in '!'..'~' }) {
+            throw JSONException("Invalid session bearer.")
+        }
+        AuthSessionDto(bearer, type, getLong("expires_at_epoch_s"), decodeAuthUser(getJSONObject("user")))
+    }
+
+    fun decodeAuthUser(json: String): AuthUserDto = decodeAuthUser(JSONObject(json))
+
+    private fun decodeAuthUser(json: JSONObject): AuthUserDto = json.run {
+        AuthUserDto(
+            id = getString("id"),
+            username = getString("username"),
+            role = wireEnum(getString("role"), AuthRole.entries, AuthRole::wireValue),
+            isActive = getBoolean("is_active"),
+        )
+    }
+
     fun decodeHealthStatus(json: String): HealthStatusDto = JSONObject(json).run {
         HealthStatusDto(
             status = getString("status"),

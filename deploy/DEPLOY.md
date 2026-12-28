@@ -1,6 +1,6 @@
 # 阿里云单机部署
 
-Paper Eraser 使用独立的 Compose 栈，复用 `app_default` 网络和 `app-caddy-1` 的 HTTP 入口。备案前默认通过 SSH 隧道访问 `http://127.0.0.1:8080/paper-eraser`。容器在宿主机仅绑定 `127.0.0.1:8000`。Compose 文件及运行时环境文件分别位于 `/opt/paper-eraser/deploy/docker-compose.yml` 和 `/opt/paper-eraser/deploy/.env`，构建上下文是仓库根目录。
+Paper Eraser 使用独立的 Compose 栈，复用 `app_default` 网络和 `app-caddy-1` 的 HTTP 入口。生产模板的客户端地址为 `http://47.105.114.38/paper-eraser`，也可通过 SSH 隧道联调。容器在宿主机仅绑定 `127.0.0.1:8000`。Compose 文件及运行时环境文件分别位于 `/opt/paper-eraser/deploy/docker-compose.yml` 和 `/opt/paper-eraser/deploy/.env`，构建上下文是仓库根目录。
 
 ## 部署
 
@@ -12,31 +12,50 @@ Paper Eraser 使用独立的 Compose 栈，复用 `app_default` 网络和 `app-c
 ./scripts/deploy_aliyun.sh --host root@47.105.114.38 --dry-run
 ```
 
-首次部署可通过 `--init-env-from-local` 初始化服务器的环境文件。本机需要安装 python-dotenv，项目的 `.venv` 已包含此依赖。脚本使用生产模板，从根目录 `.env` 导入两项 TextIn 凭据并生成 32 字节随机十六进制网关令牌，再通过 SSH 标准输入传输并以权限 `600` 创建服务器文件。服务器已有环境文件时直接沿用，包括已有令牌。 [生产模板](.env.production.example)
+首次部署时，可用 `--init-env-from-local` 从仓库根目录的本地 `.env` 导入两项 TextIn 凭据。脚本使用 [生产模板](.env.production.example)，独立生成 32 字节随机网关令牌及会话签名密钥，通过 SSH 标准输入写入服务器的 `deploy/.env`，文件权限为 `600`。本机需安装 python-dotenv，项目的 `.venv` 已包含此依赖。
 
 ```bash
-./scripts/deploy_aliyun.sh --host root@47.105.114.38 --init-env-from-local
+./scripts/deploy_aliyun.sh --host root@47.105.114.38 --init-env-from-local \
+  --public-base-url http://47.105.114.38/paper-eraser
 ```
 
-也可以直接在服务器以 `umask 077` 创建 `/opt/paper-eraser/deploy/.env`，按生产模板填写配置与凭据。生产 TextIn 要求 `GATEWAY_ACCESS_TOKEN` 至少 16 个字符，以及带 `/paper-eraser` 的绝对 `PUBLIC_BASE_URL`。再执行 `chmod 600 /opt/paper-eraser/deploy/.env`。已配置环境文件时，首次或后续发布可直接运行下列命令。通过 `--remote-dir /opt/paper-eraser` 可指定部署目录。
+升级已有部署时，同一命令可补齐缺失的 `AUTH_JWT_SECRET`，并按 `--public-base-url` 更新公网地址。已有 TextIn 凭据和网关令牌会继续使用，重复执行相同命令会沿用已配置的签名密钥。也可以在服务器使用 `umask 077` 手工配置 `/opt/paper-eraser/deploy/.env` 并设置权限为 `600`。生产 TextIn 要求 `GATEWAY_ACCESS_TOKEN` 至少 16 个字符，`AUTH_JWT_SECRET` 至少 32 个字符。已有长度不足的值需要在服务器上修正。
+
+`PUBLIC_BASE_URL` 必须是客户端可访问且包含 `/paper-eraser` 的 HTTP 或 HTTPS URL。生产部署默认拒绝回环地址和 Android 模拟器宿主机地址 `10.0.2.2`。通过 SSH 隧道或模拟器联调时，可显式传入 `--allow-loopback-public-url`。
+
+配置齐全后，可直接运行以下命令。通过 `--remote-dir /opt/paper-eraser` 可指定部署目录。
 
 ```bash
 ./scripts/deploy_aliyun.sh --host root@47.105.114.38
 ```
 
+容器默认只接受来自 `127.0.0.1` 和 Docker 网桥范围 `172.16.0.0/12` 的转发头。可在 `deploy/.env` 中通过 `UVICORN_FORWARDED_ALLOW_IPS` 配置 Caddy 的实际来源 IP 或网段，值为逗号分隔的列表。
+
 发布脚本在服务器持有同一个部署锁，覆盖 rsync 同步及清理、构建、健康检查和失败回滚。同步保护仓库根目录及 `deploy/` 下的 `.env`。脚本在构建前保留当前容器使用的镜像，容器或代理的健康检查失败时会恢复上一版镜像，并恢复本次修改过的 Caddyfile。脚本识别启用的 `:80` 或 `falimora.cn, www.falimora.cn` 站点块，并同步更新存在的注释域名块。[Caddy 路由示例](Caddyfile.snippet) 展示现有业务路由与 Paper Eraser 路由的合并方式。修改及重载前会比较宿主机与容器中的 Caddyfile 内容及 inode。若两者不一致，重建或重启 `app-caddy-1`，恢复绑定挂载后再部署。维护期间应避免并行修改同一个 Caddyfile。通过部署脚本或原地写入方式更新文件，避免 rsync 等操作替换 `/opt/app/Caddyfile` 的 inode。
 
-健康检查调用 `GET /api/v1/health`，无需 TextIn 配额，会核对返回的 `artifact_url_prefix`。公开接口文档位于 `/paper-eraser/docs`。擦除、任务查询及产物下载需通过 `X-Paper-Eraser-Token` 或 `Authorization: Bearer` 请求头鉴权。Swagger UI 可通过 **Authorize** 设置令牌。Caddy 会剥离子路径前缀，`API_ROOT_PATH` 为 OpenAPI 提供外部路径，`PUBLIC_BASE_URL` 用于生成客户端可访问的产物 URL。
+健康检查调用 `GET /api/v1/health`，无需 TextIn 配额，会核对返回的 `artifact_url_prefix`。公开接口文档位于 `/paper-eraser/docs`。擦除、任务查询及产物下载可使用登录签发的 `Authorization: Bearer` 会话令牌，或通过 `X-Paper-Eraser-Token` / `Authorization: Bearer` 提交运维网关令牌。Swagger UI 可通过 **Authorize** 设置令牌。Caddy 会剥离子路径前缀，`API_ROOT_PATH` 为 OpenAPI 提供外部路径，`PUBLIC_BASE_URL` 用于生成客户端可访问的产物 URL。
 
 ## 备案前联调
 
-通过 SSH 隧道访问 Caddy 子路径。下列命令在测试客户端运行，`PUBLIC_BASE_URL` 与生产模板一致。
+通过 SSH 隧道访问 Caddy 子路径。下列命令在测试客户端运行。使用隧道地址访问图片产物时，部署时传入 `--public-base-url http://127.0.0.1:8080/paper-eraser --allow-loopback-public-url`。
 
 ```bash
 ssh -N -L 8080:127.0.0.1:80 root@47.105.114.38
 ```
 
-确需临时公网 HTTP 联调时，在入口限制测试来源 IP，并将 `PUBLIC_BASE_URL` 设置为客户端可访问的地址（例如 `http://47.105.114.38/paper-eraser`）。网关令牌仍为必填。HTTP 会以明文传输令牌和试卷图片，请使用测试数据并在联调完毕后关闭临时公网入口。
+确需临时公网 HTTP 联调时，在入口限制测试来源 IP，并将 `PUBLIC_BASE_URL` 设置为客户端可访问的地址（例如 `http://47.105.114.38/paper-eraser`）。网关令牌仍为必填。HTTP 会以明文传输密码、邀请码、令牌和试卷图片，请使用测试数据并在联调完毕后关闭临时公网入口。
+
+## 管理员与邀请码
+
+在 `/opt/paper-eraser` 下通过容器 CLI 操作认证库。管理员密码默认由终端隐藏输入，自动化也可以使用 `--password-stdin` 从标准输入读取。创建邀请码时输出一次明文，请通过受控渠道分发。
+
+```bash
+docker compose -f deploy/docker-compose.yml exec paper-eraser-api python -m paper_eraser.cli.auth create-admin --username admin
+docker compose -f deploy/docker-compose.yml exec paper-eraser-api python -m paper_eraser.cli.auth create-invite --label "内测" --max-uses 5 --expires-days 7
+docker compose -f deploy/docker-compose.yml exec paper-eraser-api python -m paper_eraser.cli.auth list-invites
+```
+
+使用 `list-users` 查看账号；`reset-password --username` 重置管理员密码，`disable-user --username` 禁用账号，两者都会立即使该账号的既有会话失效。使用 `revoke-invite --id` 停止邀请码后续兑换。会话默认有效期为七天，登录与邀请码兑换共用按来源 IP 计算的滑动窗口，默认每 60 秒最多 10 次。
 
 ## 运维与回滚
 
@@ -51,7 +70,7 @@ curl -fsS http://127.0.0.1:8000/api/v1/health
 curl -fsS http://127.0.0.1/paper-eraser/api/v1/health
 ```
 
-保持单个 Uvicorn worker。容器内存上限为 768 MiB。生产默认允许 1 个擦除请求在途和 1 个预处理任务并发，产物存储上限为 96 MiB，TTL 为 600 秒。重新创建或重启网关会清空进程内任务和图片产物。修改环境文件后，在部署目录执行 `docker compose -f deploy/docker-compose.yml up -d --wait` 让 Compose 应用新环境。
+保持单个 Uvicorn worker。容器内存上限为 768 MiB。生产默认允许 1 个擦除请求在途和 1 个预处理任务并发，产物存储上限为 96 MiB，TTL 为 600 秒。重新创建或重启网关会清空进程内任务和图片产物。账号、邀请码及会话保存在独立的 `paper_eraser_data` 命名卷中。修改环境文件后，在部署目录执行 `docker compose -f deploy/docker-compose.yml up -d --wait` 让 Compose 应用新环境。
 
 自动回滚复用当前 Compose 和环境文件。需要连同部署配置回退时，可在本地切到已验证的交付版本，再用同一部署命令发布。若需要撤下服务，先从 Caddyfile 移除 Paper Eraser 路由并校验、重载 Caddy，再运行 `docker compose -f deploy/docker-compose.yml down`。外部网络由既有服务管理。
 

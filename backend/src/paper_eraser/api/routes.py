@@ -95,6 +95,7 @@ class EraseGatewayController:
         mode: EraseMode = EraseMode.RAW_ERASE,
         preprocess_options: PreprocessOptions | None = None,
         task_id: str | None = None,
+        owner_user_id: str | None = None,
     ) -> EraseResponseDTO:
         """Handle ``POST /api/v1/erase`` and return ``EraseResponseDTO``."""
         request = EraseTaskRequest(
@@ -106,6 +107,7 @@ class EraseGatewayController:
             mode=mode,
             preprocess_options=preprocess_options or PreprocessOptions(),
             task_id=task_id,
+            owner_user_id=owner_user_id,
         )
         result = self._pipeline.execute(request)
         return EraseResponseDTO.from_task_result(
@@ -113,14 +115,22 @@ class EraseGatewayController:
             artifact_url_prefix=self.artifact_url_prefix,
         )
 
-    def get_task(self, task_id: str) -> EraseResponseDTO:
+    def get_task(
+        self, task_id: str, *, owner_user_id: str | None = None, allow_cross_owner: bool = False,
+    ) -> EraseResponseDTO:
         """Handle ``GET /api/v1/tasks/{task_id}`` for mobile background/weak-network recovery."""
-        result = self._pipeline.get_task_result(task_id)
+        result = self._pipeline.get_task_result(
+            task_id, owner_user_id=owner_user_id, allow_cross_owner=allow_cross_owner,
+        )
         return EraseResponseDTO.from_task_result(
             result,
             artifact_url_prefix=self.artifact_url_prefix,
         )
 
-    def get_artifact(self, artifact_id: str) -> ImagePayload:
+    def get_artifact(
+        self, artifact_id: str, *, owner_user_id: str | None = None, allow_cross_owner: bool = False,
+    ) -> ImagePayload:
         """Handle ``GET /api/v1/artifacts/{artifact_id}``."""
-        return self._artifact_store.get(artifact_id)
+        return self._artifact_store.get(
+            artifact_id, owner_user_id=owner_user_id, allow_cross_owner=allow_cross_owner,
+        )

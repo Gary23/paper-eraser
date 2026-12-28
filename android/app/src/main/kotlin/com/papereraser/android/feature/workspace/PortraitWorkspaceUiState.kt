@@ -1,11 +1,13 @@
 package com.papereraser.android.feature.workspace
 
+import com.papereraser.android.core.config.GatewaySettings
 import com.papereraser.android.core.config.PortraitOrientationPolicy
 import com.papereraser.android.core.config.SafeAreaInsetsDp
 import com.papereraser.android.core.imaging.FlashMode
 import com.papereraser.android.core.imaging.PaperEdgeGuideFrame
 import com.papereraser.android.core.imaging.RawCapturedImageRef
 import com.papereraser.android.core.model.ApiErrorDto
+import com.papereraser.android.core.model.AuthUserDto
 import com.papereraser.android.core.model.BrushStroke
 import com.papereraser.android.core.model.BrushConfig
 import com.papereraser.android.core.model.ClientUploadConstraintsDto
@@ -23,10 +25,10 @@ import com.papereraser.android.core.model.ViewportTransform
 /**
  * Single-paper Phase 1 lifecycle phases on fixed-portrait Android.
  *
- * Notice: No user auth, payment, or Phase 2 dual-mode UI is modeled here.
  * `selectedMode` stays locked to `EraseMode.RAW_ERASE` as the Phase 2 seam.
  */
 enum class PortraitWorkspacePhase {
+    LOGIN,
     CAPTURE_GUIDE,
     CROP_ROTATE_REVIEW,
     PRE_COMPRESSING,
@@ -71,7 +73,11 @@ data class PortraitChromeState(
  * Immutable UDF UI State observed by Jetpack Compose screens.
  */
 data class PortraitWorkspaceUiState(
-    val phase: PortraitWorkspacePhase = PortraitWorkspacePhase.CAPTURE_GUIDE,
+    val phase: PortraitWorkspacePhase = PortraitWorkspacePhase.LOGIN,
+    val currentUser: AuthUserDto? = null,
+    val isSubmittingAuth: Boolean = false,
+    val authErrorMessage: String? = null,
+    val gatewayBaseUrl: String = GatewaySettings.DEFAULT_GATEWAY_BASE_URL,
     /** Phase 1 locks this to `RAW_ERASE`; extension seam for Phase 2 dual-mode. */
     val selectedMode: EraseMode = EraseMode.RAW_ERASE,
     val uploadConstraints: ClientUploadConstraintsDto = ClientUploadConstraintsDto(),

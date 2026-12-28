@@ -54,7 +54,7 @@ SOURCE_COMMENTS = re.compile(
 )
 STRING_CONCAT = re.compile(r"""(["'])\s*\+\s*\1""")
 
-API_ENUMS = ("EraseMode", "TaskStatus", "ImageFormat", "BrushToolKind")
+API_ENUMS = ("EraseMode", "TaskStatus", "ImageFormat", "BrushToolKind", "AuthRole")
 EDITOR_ENUMS = (
     "EraseFillStrategy", "ComparisonMode", "GestureArbitrationMode",
     "PortraitBottomBarTab", "CanvasLayerId",
@@ -62,6 +62,7 @@ EDITOR_ENUMS = (
 API_DTOS = (
     "ClientUploadConstraints", "HealthStatus", "CoordinateSpace",
     "ManualFallback", "EraseTimings", "EraseResponse", "ApiError",
+    "AuthUser", "AuthSession", "LoginRequest", "InviteLoginRequest",
 )
 EXPORT_TARGET_SEMANTIC_MAP = {
     "system_gallery": "MEDIA_STORE_GALLERY",
@@ -198,6 +199,9 @@ def canonicalize_python_type(annotation: ast.expr) -> tuple[str, bool]:
         "float": "float",
         "bool": "bool",
         "str": "str",
+        "Literal['bearer']": "str",
+        "AuthRole": "AuthRole",
+        "AuthUserDTO": "AuthUserDTO",
         "tuple[str, ...]": "list[str]",
         "ImageFormat": "ImageFormat",
         "NormalizedCropRect": "NormalizedCropRectDTO",
@@ -226,6 +230,9 @@ def canonicalize_ts_type(raw_type: str) -> tuple[str, bool]:
         "number": "number",
         "boolean": "bool",
         "string": "str",
+        "'bearer'": "str",
+        "AuthRole": "AuthRole",
+        "AuthUserDTO": "AuthUserDTO",
         "ImageFormat[]": "list[ImageFormat]",
         "NormalizedOutputImageFormat[]": "list[ImageFormat]",
         "EraseMode[]": "list[EraseMode]",
@@ -255,6 +262,8 @@ def canonicalize_kotlin_type(raw_type: str) -> tuple[str, bool]:
         "Double": "float",
         "Boolean": "bool",
         "String": "str",
+        "AuthRole": "AuthRole",
+        "AuthUserDto": "AuthUserDTO",
         "EraseMode": "EraseMode",
         "TaskStatus": "TaskStatus",
         "List<ImageFormat>": "list[ImageFormat]",
@@ -488,16 +497,20 @@ class TestSecurityGuardrails(unittest.TestCase):
     def test_deployment_files_have_no_embedded_credentials(self) -> None:
         deploy = ROOT / "deploy"
         template = deploy / ".env.production.example"
-        self.assertCountEqual(
-            re.findall(r"(?m)^(?:TEXTIN_(?:APP_ID|SECRET_CODE)|GATEWAY_ACCESS_TOKEN)=$", read(template)),
-            ["TEXTIN_APP_ID=", "TEXTIN_SECRET_CODE=", "GATEWAY_ACCESS_TOKEN="],
-        )
+        secret_keys = r"TEXTIN_(?:APP_ID|SECRET_CODE)|GATEWAY_ACCESS_TOKEN|AUTH_JWT_SECRET"
+        for env_template in (ROOT / ".env.example", template):
+            with self.subTest(template=env_template):
+                self.assertCountEqual(
+                    re.findall(rf"(?m)^(?:{secret_keys})=.*$", read(env_template)),
+                    ["TEXTIN_APP_ID=", "TEXTIN_SECRET_CODE=", "GATEWAY_ACCESS_TOKEN=",
+                     "AUTH_JWT_SECRET="],
+                )
         for path in deploy.rglob("*"):
             if path.is_file() and (not path.name.startswith(".env") or path == template):
                 source = read(path)
                 self.assertFalse(HARDCODED_CREDENTIAL.search(source), path.name)
                 self.assertFalse(
-                    re.search(r"(?mi)^[ \t]*TEXTIN_(?:APP_ID|SECRET_CODE)[ \t]*=[ \t]*\S", source),
+                    re.search(rf"(?mi)^[ \t]*(?:{secret_keys})[ \t]*=[ \t]*[^\s\n]", source),
                     path.name,
                 )
 
@@ -611,6 +624,7 @@ class TestCrossEndContracts(unittest.TestCase):
         kotlin = without_source_comments(read(KOTLIN / "model/EraseApiModels.kt"))
         ts_optional_fields = {
             ("ApiError", "provider_request_id"),
+            ("InviteLoginRequest", "device_label"),
             ("PreprocessOptions", "max_long_edge_px"),
             ("PreprocessOptions", "manual_rotation_degrees"),
             ("PreprocessOptions", "manual_crop_rect"),

@@ -2,10 +2,14 @@ package com.papereraser.android.core.network
 
 import com.papereraser.android.core.imaging.PreUploadPreparationReport
 import com.papereraser.android.core.model.ApiErrorDto
+import com.papereraser.android.core.model.AuthSessionDto
+import com.papereraser.android.core.model.AuthUserDto
 import com.papereraser.android.core.model.EraseMode
 import com.papereraser.android.core.model.EraseResponseDto
 import com.papereraser.android.core.model.HealthStatusDto
 import com.papereraser.android.core.model.ImageFormat
+import com.papereraser.android.core.model.InviteLoginRequestDto
+import com.papereraser.android.core.model.LoginRequestDto
 import com.papereraser.android.core.model.PreprocessOptionsDto
 
 /**
@@ -80,6 +84,14 @@ sealed interface GatewayResult<out T> {
  * JSON and uploads go through the Paper Eraser backend gateway.
  */
 interface EraseGatewayApi {
+    /** Return a client scoped to this endpoint and the supplied session. */
+    fun withSessionBearer(bearerToken: String?): EraseGatewayApi
+
+    suspend fun loginWithPassword(request: LoginRequestDto): GatewayResult<AuthSessionDto>
+    suspend fun loginWithInviteCode(request: InviteLoginRequestDto): GatewayResult<AuthSessionDto>
+    suspend fun fetchCurrentUser(): GatewayResult<AuthUserDto>
+    suspend fun logout(): GatewayResult<Unit>
+
     /** `GET /api/v1/health` — fetch readiness, active modes, URL prefix & upload constraints. */
     suspend fun checkHealth(): GatewayResult<HealthStatusDto>
 

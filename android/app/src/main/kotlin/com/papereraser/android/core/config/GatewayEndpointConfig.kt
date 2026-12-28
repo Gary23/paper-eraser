@@ -22,7 +22,8 @@ data class GatewayEndpointConfig(
     }
 
     private val prefix = "/" + apiPrefix.trim('/')
-    val normalizedApiBaseUrl: String = baseUrl.toString().trimEnd('/') + prefix
+    val normalizedGatewayBaseUrl: String = baseUrl.toString().trimEnd('/')
+    val normalizedApiBaseUrl: String = normalizedGatewayBaseUrl + prefix
 
     fun resolveArtifactUrl(artifactUrlOrPath: String): String {
         val path = artifactUrlOrPath.trim()

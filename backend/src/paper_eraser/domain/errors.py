@@ -150,3 +150,8 @@ class TaskConflictError(PaperEraserError):
             code=ErrorCode.TASK_ALREADY_EXISTS,
             retryable=False,
         )
+
+
+class UnauthorizedError(PaperEraserError):
+    def __init__(self) -> None:
+        super().__init__("Missing or invalid credentials.", code=ErrorCode.UNAUTHORIZED)

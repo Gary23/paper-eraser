@@ -22,6 +22,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.papereraser.android.core.config.*
 import com.papereraser.android.core.imaging.*
 import com.papereraser.android.core.network.OkHttpEraseGatewayApi
+import com.papereraser.android.feature.auth.LoginScreen
 import com.papereraser.android.feature.capture.CaptureScreen
 import com.papereraser.android.feature.crop.CropScreen
 import com.papereraser.android.feature.editor.*
@@ -36,7 +37,8 @@ class MainActivity : ComponentActivity() {
         PortraitWorkspaceViewModel.factory {
             PortraitWorkspaceViewModel(
                 OkHttpEraseGatewayApi(store.load()), AndroidPreUploadImagePreparer(applicationContext),
-                AndroidFallbackLayerComposer(), DefaultManualFallbackCanvasEngine(), store = store,
+                AndroidFallbackLayerComposer(), DefaultManualFallbackCanvasEngine(),
+                authStore = SharedPreferencesAuthSessionStore(applicationContext, store), store = store,
                 discardCapture = CaptureCache(applicationContext.cacheDir)::discard,
             )
         }
@@ -74,10 +76,10 @@ private fun Workspace(vm: PortraitWorkspaceViewModel, store: GatewaySettingsStor
     val insets = SafeAreaInsetsDp(padding.calculateTopPadding().value, padding.calculateBottomPadding().value,
         padding.calculateStartPadding(direction).value, padding.calculateEndPadding(direction).value)
     LaunchedEffect(insets) { send(UpdateSafeAreaInsets(insets)) }
+    LaunchedEffect(state.phase == LOGIN) { if (state.phase == LOGIN) settings = false }
     LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { send(OnAppBackgrounded) }
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { send(OnAppResumed) }
     LaunchedEffect(vm) {
-        send(InitializeGatewayHealth)
         vm.effects.collect { effect ->
             val text = when (effect) {
                 is PortraitWorkspaceEffect.ExportCompleted -> when (val result = effect.outcome) {
@@ -92,9 +94,10 @@ private fun Workspace(vm: PortraitWorkspaceViewModel, store: GatewaySettingsStor
             Toast.makeText(context, text, Toast.LENGTH_SHORT).show()
         }
     }
-    BackHandler(state.phase != CAPTURE_GUIDE && !settings) { send(ReturnToCapture) }
-    Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
+    BackHandler(state.phase != CAPTURE_GUIDE && state.phase != LOGIN && !settings) { send(ReturnToCapture) }
+    Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding), contentAlignment = Alignment.Center) {
         when (state.phase) {
+            LOGIN -> LoginScreen(state.gatewayBaseUrl, state, send) { settings = true }
             CAPTURE_GUIDE -> CaptureScreen(state, send) { settings = true }
             CROP_ROTATE_REVIEW -> CropScreen(checkNotNull(state.pendingCropReview), send)
             FALLBACK_EDITING -> EditorScreen(state, vm.composer as AndroidFallbackLayerComposer, send) { settings = true }

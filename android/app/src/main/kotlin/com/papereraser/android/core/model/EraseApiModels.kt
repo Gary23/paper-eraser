@@ -35,6 +35,42 @@ enum class BrushToolKind(val wireValue: String) {
     RESTORE_ORIGINAL("restore_original"),
 }
 
+enum class AuthRole(val wireValue: String) {
+    ADMIN("admin"),
+    TESTER("tester"),
+}
+
+data class AuthUserDto(
+    val id: String,
+    val username: String,
+    val role: AuthRole,
+    val isActive: Boolean,
+)
+
+data class AuthSessionDto(
+    val accessToken: String,
+    val tokenType: String,
+    val expiresAtEpochS: Long,
+    val user: AuthUserDto,
+) {
+    override fun toString(): String =
+        "AuthSessionDto(tokenType=$tokenType, expiresAtEpochS=$expiresAtEpochS, user=$user)"
+}
+
+data class LoginRequestDto(
+    val username: String,
+    val password: String,
+) {
+    override fun toString(): String = "LoginRequestDto(username=$username)"
+}
+
+data class InviteLoginRequestDto(
+    val inviteCode: String,
+    val deviceLabel: String? = null,
+) {
+    override fun toString(): String = "InviteLoginRequestDto(deviceLabel=$deviceLabel)"
+}
+
 /**
  * Mirrors backend `ClientUploadConstraintsDTO`.
  * Guides `PreUploadImagePreparer` on EXIF normalization & long-edge downscaling.

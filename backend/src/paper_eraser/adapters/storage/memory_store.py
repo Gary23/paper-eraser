@@ -7,6 +7,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Generic, TypeVar
 
 from paper_eraser.domain.enums import ErrorCode
@@ -122,7 +123,13 @@ class _ExpiringStore(Generic[Value]):
             return self._total_bytes
 
 
-class InMemoryArtifactStore(_ExpiringStore[ImagePayload]):
+@dataclass(frozen=True, slots=True)
+class _StoredArtifact:
+    payload: ImagePayload
+    owner_user_id: str | None
+
+
+class InMemoryArtifactStore(_ExpiringStore[_StoredArtifact]):
     """Process-local image storage with TTL expiration and byte budget eviction."""
 
     def __init__(
@@ -137,21 +144,25 @@ class InMemoryArtifactStore(_ExpiringStore[ImagePayload]):
             ttl_seconds=ttl_seconds,
             max_items=max_items,
             max_total_bytes=max_total_bytes,
-            size_fn=lambda payload: len(payload.content),
+            size_fn=lambda artifact: len(artifact.payload.content),
             clock=clock,
         )
 
-    def save(self, payload: ImagePayload, *, category: str) -> str:
+    def save(
+        self, payload: ImagePayload, *, category: str, owner_user_id: str | None = None,
+    ) -> str:
         safe_category = category.strip().lower() or "artifact"
         artifact_id = f"{safe_category}_{uuid.uuid4().hex[:12]}"
-        self._save(artifact_id, payload)
+        self._save(artifact_id, _StoredArtifact(payload, owner_user_id))
         return artifact_id
 
-    def get(self, artifact_id: str) -> ImagePayload:
-        payload = self._get(artifact_id)
-        if payload is None:
+    def get(
+        self, artifact_id: str, *, owner_user_id: str | None = None, allow_cross_owner: bool = False,
+    ) -> ImagePayload:
+        artifact = self._get(artifact_id)
+        if artifact is None or (not allow_cross_owner and artifact.owner_user_id != owner_user_id):
             raise ArtifactNotFoundError(artifact_id)
-        return payload
+        return artifact.payload
 
     def delete(self, artifact_id: str) -> None:
         self._delete(artifact_id)
@@ -173,12 +184,14 @@ class InMemoryTaskResultStore(_ExpiringStore[EraseTaskResult]):
             clock=clock,
         )
 
-    def save_task_result(self, result: EraseTaskResult) -> None:
-        self._save(result.task_id, result)
+    def save_task_result(self, result: EraseTaskResult, *, allow_overwrite: bool = True) -> None:
+        self._save(result.task_id, result, allow_overwrite=allow_overwrite)
 
-    def get_task_result(self, task_id: str) -> EraseTaskResult:
+    def get_task_result(
+        self, task_id: str, *, owner_user_id: str | None = None, allow_cross_owner: bool = False,
+    ) -> EraseTaskResult:
         result = self._get(task_id)
-        if result is None:
+        if result is None or (not allow_cross_owner and result.owner_user_id != owner_user_id):
             raise TaskNotFoundError(task_id)
         return result
 

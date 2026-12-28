@@ -1,7 +1,11 @@
 package com.papereraser.android.core.network
 
 import com.papereraser.android.core.config.GatewayEndpointConfig
+import com.papereraser.android.core.config.GatewaySettings
 import com.papereraser.android.core.model.ApiErrorDto
+import com.papereraser.android.core.model.AuthRole
+import com.papereraser.android.core.model.AuthSessionDto
+import com.papereraser.android.core.model.AuthUserDto
 import com.papereraser.android.core.model.BrushToolKind
 import com.papereraser.android.core.model.ClientUploadConstraintsDto
 import com.papereraser.android.core.model.CoordinateSpaceDto
@@ -9,10 +13,14 @@ import com.papereraser.android.core.model.EraseMode
 import com.papereraser.android.core.model.EraseResponseDto
 import com.papereraser.android.core.model.EraseTimingsDto
 import com.papereraser.android.core.model.HealthStatusDto
+import com.papereraser.android.core.model.InviteLoginRequestDto
+import com.papereraser.android.core.model.LoginRequestDto
 import com.papereraser.android.core.model.ManualFallbackDto
 import com.papereraser.android.core.model.NormalizedCropRectDto
 import com.papereraser.android.core.model.PreprocessOptionsDto
 import com.papereraser.android.core.model.TaskStatus
+import java.util.UUID
+import org.json.JSONException
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -20,6 +28,35 @@ import org.junit.Assert.assertThrows
 import org.junit.Test
 
 class GatewayEndpointConfigAndJsonCodecTest {
+    @Test
+    fun defaultsToHostedGatewayWithDeploymentSubpath() {
+        assertEquals("http://47.105.114.38/paper-eraser", GatewaySettings().gatewayBaseUrl)
+        assertEquals("http://47.105.114.38/paper-eraser/api/v1", GatewaySettings().endpoint.normalizedApiBaseUrl)
+    }
+
+    @Test
+    fun authRequestsAndResponsesUseBackendWireFields() {
+        val input = UUID.randomUUID().toString()
+        val login = JSONObject(GatewayJsonCodec.encodeLoginRequest(LoginRequestDto("admin", input)))
+        assertEquals(setOf("username", "password"), login.keySet())
+        assertEquals("admin", login.getString("username"))
+        assertEquals(input, login.getString("password"))
+        val invite = JSONObject(GatewayJsonCodec.encodeInviteLoginRequest(InviteLoginRequestDto(input, "Tablet")))
+        assertEquals(setOf("invite_code", "device_label"), invite.keySet())
+        assertEquals(input, invite.getString("invite_code"))
+        assertEquals("Tablet", invite.getString("device_label"))
+        val withoutLabel = JSONObject(GatewayJsonCodec.encodeInviteLoginRequest(InviteLoginRequestDto(input)))
+        assertEquals(JSONObject.NULL, withoutLabel.get("device_label"))
+
+        val session = authFixture()
+        val sessionJson = authSessionJson(session)
+        assertEquals(session, GatewayJsonCodec.decodeAuthSession(sessionJson.toString()))
+        assertEquals(session.user, GatewayJsonCodec.decodeAuthUser(sessionJson.getJSONObject("user").toString()))
+        assertThrows(JSONException::class.java) {
+            GatewayJsonCodec.decodeAuthSession(sessionJson.put("token_type", "unknown").toString())
+        }
+    }
+
     @Test
     fun normalizesApiBaseAndArtifactUrlsWithDeploymentSubpath() {
         val endpoint = GatewayEndpointConfig("  HTTPS://gateway.example:443/paper-eraser/// ")
@@ -81,6 +118,20 @@ class GatewayEndpointConfigAndJsonCodecTest {
 }
 
 internal const val FORBIDDEN_ENCODED_URL = "https://api.%74extin.com./image"
+
+internal fun authFixture() = AuthSessionDto(
+    UUID.randomUUID().toString(), "bearer", 4_000_000_000L, AuthUserDto("u-1", "tester", AuthRole.TESTER, true),
+)
+
+internal fun authSessionJson(dto: AuthSessionDto) = JSONObject()
+    .put("access_token", dto.accessToken)
+    .put("token_type", dto.tokenType)
+    .put("expires_at_epoch_s", dto.expiresAtEpochS)
+    .put("user", JSONObject()
+        .put("id", dto.user.id)
+        .put("username", dto.user.username)
+        .put("role", dto.user.role.wireValue)
+        .put("is_active", dto.user.isActive))
 
 internal fun healthFixture() = HealthStatusDto(
     "ok", listOf(EraseMode.RAW_ERASE), "mock", "/api/v1/artifacts",

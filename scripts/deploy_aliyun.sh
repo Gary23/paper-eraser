@@ -6,9 +6,12 @@ usage() {
     cat <<'HELP'
 用法：scripts/deploy_aliyun.sh --host 用户@主机 [--remote-dir /opt/paper-eraser]
                               [--dry-run] [--init-env-from-local]
+                              [--public-base-url URL] [--allow-loopback-public-url]
 
 --dry-run              仅显示部署步骤，不连接服务器或读取本地凭据
---init-env-from-local  首次部署时，导入本地 TextIn 凭据并生成网关令牌
+--init-env-from-local  首次部署时导入凭据，已有环境文件时补齐缺失的会话签名密钥
+--public-base-url      设置客户端可访问的 PUBLIC_BASE_URL，须包含 /paper-eraser
+--allow-loopback-public-url  允许隧道或模拟器测试使用回环 PUBLIC_BASE_URL
 HELP
 }
 
@@ -17,6 +20,8 @@ remote_dir="/opt/paper-eraser"
 dry_run=false
 init_env=false
 production_env=""
+public_base_override=""
+allow_loopback=false
 while (($#)); do
     case "$1" in
         --host|--remote-dir)
@@ -24,6 +29,12 @@ while (($#)); do
             if [[ "$1" == --host ]]; then host=$2; else remote_dir=$2; fi
             shift 2
             ;;
+        --public-base-url)
+            if (($# < 2)) || [[ -z "$2" || "$2" == -* ]]; then usage >&2; exit 2; fi
+            public_base_override=$2
+            shift 2
+            ;;
+        --allow-loopback-public-url) allow_loopback=true; shift ;;
         --dry-run) dry_run=true; shift ;;
         --init-env-from-local) init_env=true; shift ;;
         -h|--help) usage; exit 0 ;;
@@ -42,7 +53,7 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 if "$dry_run"; then
     printf '[dry-run] 获取远端部署锁并同步部署文件到 %s:%s\n' "$host" "$remote_dir"
     if "$init_env"; then
-        printf '[dry-run] 从生产模板初始化 deploy/.env（仅在文件不存在时写入）\n'
+        printf '[dry-run] 初始化 deploy/.env 或补齐缺失的会话签名密钥\n'
     else
         printf '[dry-run] 检查服务器 deploy/.env\n'
     fi
@@ -109,7 +120,8 @@ for key in ("TEXTIN_APP_ID", "TEXTIN_SECRET_CODE"):
     if not value or not re.fullmatch(r"[A-Za-z0-9_.+/=-]+", value):
         raise SystemExit(f"{key} 缺失或无法自动导入，请在服务器上填写生产环境文件。")
     template = template.replace(f"{key}=\n", f"{key}={value}\n")
-template = template.replace("GATEWAY_ACCESS_TOKEN=\n", f"GATEWAY_ACCESS_TOKEN={secrets.token_hex(32)}\n")
+for key in ("GATEWAY_ACCESS_TOKEN", "AUTH_JWT_SECRET"):
+    template = template.replace(f"{key}=\n", f"{key}={secrets.token_hex(32)}\n")
 print(template, end="")
 PY
     )
@@ -138,6 +150,10 @@ INIT
     unset production_env
 fi
 
+# %q 将参数作为远端 Bash 的字面值传输。
+printf 'init_env=%q\npublic_base_override=%q\nallow_loopback=%q\n' \
+    "$init_env" "$public_base_override" "$allow_loopback" >&3
+
 cat >&3 <<'REMOTE'
 set -euo pipefail
 if [[ ! -f deploy/.env || -L deploy/.env || "$(stat -c %a deploy/.env)" != 600 ]]; then
@@ -146,37 +162,95 @@ if [[ ! -f deploy/.env || -L deploy/.env || "$(stat -c %a deploy/.env)" != 600 ]
 fi
 
 compose=(docker compose -f deploy/docker-compose.yml)
+# Compose 解析现有 dotenv 文件，迁移仅写入需要更新的字段。
 if ! public_base_url=$("${compose[@]}" config --format json 2>/dev/null | python3 -c '
+import ipaddress
 import json
+import os
+import re
+import secrets
+import socket
 import sys
+import tempfile
+from pathlib import Path
 from urllib.parse import urlsplit
 
+override, allow_loopback, init_env = sys.argv[1:]
 try:
     env = json.load(sys.stdin)["services"]["paper-eraser-api"]["environment"]
-    base = (env.get("PUBLIC_BASE_URL") or "").strip().rstrip("/")
+    def value(key):
+        return (env.get(key) or "").strip()
+
+    base = (override or value("PUBLIC_BASE_URL")).strip().rstrip("/")
     url = urlsplit(base)
-    ready = (
-        env.get("API_ROOT_PATH") == "/paper-eraser"
-        and (env.get("APP_ENV") or "").strip().lower() == "production"
-        and (env.get("ERASER_PROVIDER") or "").strip().lower() == "textin"
-        and all((env.get(key) or "").strip() for key in ("TEXTIN_APP_ID", "TEXTIN_SECRET_CODE"))
-        and len((env.get("GATEWAY_ACCESS_TOKEN") or "").strip()) >= 16
-        and url.scheme in {"http", "https"}
-        and url.hostname
-        and url.username is None
-        and url.password is None
-        and not url.query
-        and not url.fragment
+    host = url.hostname
+    valid_url = (
+        url.scheme in {"http", "https"}
+        and host is not None
+        and re.fullmatch(r"(?:[A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\])(?::[0-9]+)?", url.netloc) is not None
+        and url.port != 0
         and url.path == "/paper-eraser"
+        and "?" not in base
+        and "#" not in base
         and not any(char.isspace() for char in base)
     )
-except (ValueError, KeyError, TypeError, AttributeError):
-    ready = False
-if not ready:
-    sys.exit(1)
+except (KeyError, TypeError, ValueError, AttributeError):
+    sys.exit("请检查生产 Compose 配置与 PUBLIC_BASE_URL。")
+
+if (
+    env.get("API_ROOT_PATH") != "/paper-eraser"
+    or value("APP_ENV").lower() != "production"
+    or value("ERASER_PROVIDER").lower() != "textin"
+    or not all(value(key) for key in ("TEXTIN_APP_ID", "TEXTIN_SECRET_CODE"))
+):
+    sys.exit("请检查 API_ROOT_PATH、APP_ENV、ERASER_PROVIDER 和 TextIn 凭据。")
+if not valid_url:
+    sys.exit("PUBLIC_BASE_URL 必须是包含 /paper-eraser 的 HTTP 或 HTTPS URL。")
+
+host = host.rstrip(".")
+loopback = host == "localhost" or host.endswith(".localhost") or host == "10.0.2.2"
+try:
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        address = ipaddress.IPv4Address(socket.inet_aton(host))
+    address = getattr(address, "ipv4_mapped", None) or address
+    loopback = loopback or address.is_loopback or str(address) == "10.0.2.2"
+except (OSError, ValueError):
+    pass
+if loopback and allow_loopback != "true":
+    sys.exit("PUBLIC_BASE_URL 指向回环或模拟器地址。请设置客户端可访问的地址；隧道或模拟器测试可显式传入 --allow-loopback-public-url。")
+if len(value("GATEWAY_ACCESS_TOKEN")) < 16:
+    sys.exit("请在服务器 deploy/.env 中配置至少 16 个字符的 GATEWAY_ACCESS_TOKEN。")
+
+updates = {}
+if not value("AUTH_JWT_SECRET") and init_env == "true":
+    updates["AUTH_JWT_SECRET"] = secrets.token_hex(32)
+elif len(value("AUTH_JWT_SECRET")) < 32:
+    sys.exit("AUTH_JWT_SECRET 至少需要 32 个字符。缺失时可用 --init-env-from-local 补齐；已有短值请在服务器上修正。")
+if override and value("PUBLIC_BASE_URL") != base:
+    updates["PUBLIC_BASE_URL"] = base
+
+if updates:
+    path = Path("deploy/.env")
+    temporary = None
+    try:
+        previous = path.read_bytes()
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".env.", delete=False) as output:
+            temporary = Path(output.name)
+            output.write(previous)
+            if previous and not previous.endswith(b"\n"):
+                output.write(b"\n")
+            for key, new_value in updates.items():
+                output.write(f"{key}={new_value}\n".encode())
+        temporary.replace(path)
+    except OSError:
+        sys.exit("更新服务器 deploy/.env 失败。")
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 print(base)
-'); then
-    echo '请检查生产路径、PUBLIC_BASE_URL、TextIn 凭据和 GATEWAY_ACCESS_TOKEN（至少 16 个字符）。' >&2
+' "$public_base_override" "$allow_loopback" "$init_env"); then
     exit 1
 fi
 expected_prefix="$public_base_url/api/v1/artifacts"

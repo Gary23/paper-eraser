@@ -20,6 +20,7 @@ class PortraitWorkspaceViewModel(
     private val preparer: PreUploadImagePreparer,
     val composer: FallbackLayerComposer,
     private val engine: ManualFallbackCanvasEngine,
+    private val authStore: AuthSessionStore,
     var exportPort: PaperExportPort? = null,
     private val store: GatewaySettingsStore? = null,
     private val gatewayFactory: (GatewaySettings) -> EraseGatewayApi = { OkHttpEraseGatewayApi(it) },
@@ -27,12 +28,16 @@ class PortraitWorkspaceViewModel(
     private val recoveryDelaysMs: List<Long> = listOf(0L, 500L, 1_000L, 2_000L) + List(12) { 5_000L },
     private val recoveryTimeoutMs: Long = 60_000L,
     private val discardCapture: (RawCapturedImageRef) -> Unit = {},
+    private val nowEpochSeconds: () -> Long = { System.currentTimeMillis() / 1_000 },
 ) : ViewModel(), PortraitWorkspaceStateHolder {
     companion object {
         fun factory(create: () -> PortraitWorkspaceViewModel) = viewModelFactory { initializer { create() } }
+
+        private const val SESSION_EXPIRED = "登录已过期或已失效，请重新登录"
     }
 
-    private val mutable = MutableStateFlow(PortraitWorkspaceUiState())
+    private var settings = store?.load() ?: GatewaySettings()
+    private val mutable = MutableStateFlow(PortraitWorkspaceUiState(gatewayBaseUrl = settings.gatewayBaseUrl))
     val state = mutable.asStateFlow()
     override val currentState get() = state.value
     private val events = MutableSharedFlow<PortraitWorkspaceEffect>(extraBufferCapacity = 4)
@@ -42,15 +47,128 @@ class PortraitWorkspaceViewModel(
     private var postingTaskId: String? = null
     private var polling: Job? = null
     private var health: Job? = null
+    private var authJob: Job? = null
     private var lastAdjustment = PreUploadEditAdjustment()
+    private var session: PersistedAuthSession? = null
+
+    init {
+        val savedSession = authStore.load()
+        session = savedSession?.takeUnless { it.isExpired(nowEpochSeconds()) }
+        if (savedSession != null && session == null) {
+            clearCredentials()
+            mutable.value = currentState.copy(authErrorMessage = SESSION_EXPIRED)
+        } else {
+            gateway = gateway.withSessionBearer(session?.bearerToken)
+            if (session != null || settings.headerValue != null) enterWorkspace(verifyUser = true)
+        }
+    }
 
     fun saveSettings(settings: GatewaySettings) {
-        val client = gatewayFactory(settings)
+        val endpointChanged = settings.endpoint.normalizedApiBaseUrl != this.settings.endpoint.normalizedApiBaseUrl
+        authJob?.cancel()
+        health?.cancel()
+        if (endpointChanged) {
+            authStore.clear()
+            session = null
+        }
+        this.settings = settings
         store?.save(settings)
-        clearPaper()
-        gateway = client
+        gateway = gatewayFactory(settings).withSessionBearer(session?.bearerToken)
+        val canEnter = session != null || settings.headerValue != null
+        clearPaper(phase = if (canEnter) CAPTURE_GUIDE else LOGIN, user = session?.user)
         mutable.value = currentState.copy(uploadConstraints = ClientUploadConstraintsDto())
+        if (canEnter) enterWorkspace(verifyUser = true)
+    }
+
+    private fun enterWorkspace(verifyUser: Boolean) {
+        mutable.value = currentState.copy(
+            phase = CAPTURE_GUIDE, currentUser = session?.user, isSubmittingAuth = false, authErrorMessage = null,
+        )
         checkHealth()
+        if (verifyUser) {
+            val gatewaySnapshot = gateway
+            authJob = viewModelScope.launch(dispatcher) {
+                val result = gatewaySnapshot.fetchCurrentUser()
+                ensureActive()
+                when (result) {
+                    is GatewayResult.Success -> {
+                        session = session?.copy(user = result.data)?.also(authStore::save)
+                        mutable.value = currentState.copy(currentUser = result.data)
+                    }
+                    is GatewayResult.Failure -> handleUnauthorized(result)
+                }
+            }
+        }
+    }
+
+    private fun login(
+        invalidCredentialsMessage: String,
+        request: suspend EraseGatewayApi.() -> GatewayResult<AuthSessionDto>,
+    ) {
+        if (currentState.phase != LOGIN || currentState.isSubmittingAuth) return
+        val gatewaySnapshot = gateway
+        mutable.value = currentState.copy(isSubmittingAuth = true, authErrorMessage = null)
+        authJob = viewModelScope.launch(dispatcher) {
+            val result = gatewaySnapshot.request()
+            ensureActive()
+            when (result) {
+                is GatewayResult.Success -> {
+                    val dto = result.data
+                    val newSession = PersistedAuthSession(dto.accessToken, dto.expiresAtEpochS, dto.user)
+                    if (newSession.isExpired(nowEpochSeconds())) {
+                        mutable.value = currentState.copy(isSubmittingAuth = false, authErrorMessage = SESSION_EXPIRED)
+                    } else {
+                        authStore.save(newSession)
+                        session = newSession
+                        gateway = gatewaySnapshot.withSessionBearer(newSession.bearerToken)
+                        enterWorkspace(verifyUser = false)
+                    }
+                }
+                is GatewayResult.Failure -> {
+                    val message = when {
+                        result.isUnauthorized() -> invalidCredentialsMessage
+                        result.httpStatusCode == 429 || result.error.code == "RATE_LIMITED" -> "登录尝试过于频繁，请稍后重试"
+                        else -> "暂时无法登录，请检查网络或服务器设置后重试"
+                    }
+                    mutable.value = currentState.copy(isSubmittingAuth = false, authErrorMessage = message)
+                }
+            }
+        }
+    }
+
+    private fun logout() {
+        if (currentState.phase == LOGIN) return
+        val gatewaySnapshot = gateway
+        returnToLogin()
+        viewModelScope.launch(dispatcher) {
+            withTimeoutOrNull(4_000L) { gatewaySnapshot.logout() }
+        }
+    }
+
+    private fun clearCredentials() {
+        if (settings.headerValue != null) {
+            settings = settings.withoutOperatorCredential()
+            store?.save(settings)
+            gateway = gatewayFactory(settings)
+        }
+        gateway = gateway.withSessionBearer(null)
+        authStore.clear()
+        session = null
+    }
+
+    private fun returnToLogin(message: String? = null) {
+        authJob?.cancel()
+        health?.cancel()
+        clearCredentials()
+        clearPaper(phase = LOGIN, user = null, authError = message)
+    }
+
+    private fun GatewayResult.Failure.isUnauthorized() = httpStatusCode == 401 || error.code == "UNAUTHORIZED"
+
+    private fun handleUnauthorized(failure: GatewayResult.Failure): Boolean {
+        if (!failure.isUnauthorized()) return false
+        returnToLogin(SESSION_EXPIRED)
+        return true
     }
 
     private fun checkHealth() {
@@ -65,16 +183,35 @@ class PortraitWorkspaceViewModel(
                     uploadConstraints = result.data.uploadConstraints,
                     gatewayStatus = "网关 · ${result.data.status}",
                 )
-                is GatewayResult.Failure -> currentState.copy(gatewayStatus = "网关不可用，请检查设置")
+                is GatewayResult.Failure -> {
+                    if (handleUnauthorized(result)) return@launch
+                    currentState.copy(gatewayStatus = "网关不可用，请检查设置")
+                }
             }
         }
     }
 
     override fun dispatch(intent: PortraitWorkspaceIntent) {
         val s = currentState
+        if (s.phase == LOGIN) {
+            when (intent) {
+                is LoginWithPassword -> login("用户名或密码错误") {
+                    loginWithPassword(LoginRequestDto(intent.username.trim(), intent.password))
+                }
+                is LoginWithInviteCode -> login("邀请码无效或已失效") {
+                    loginWithInviteCode(InviteLoginRequestDto(intent.inviteCode.trim(), intent.deviceLabel))
+                }
+                ClearAuthError -> mutable.value = s.copy(authErrorMessage = null)
+                is UpdateSafeAreaInsets -> mutable.value = s.copy(chrome = s.chrome.copy(safeAreaInsets = intent.insets))
+                is BeginCropReview -> discardCapture(intent.imageRef)
+                is SubmitCapturedImage -> discardCapture(intent.imageRef)
+                else -> Unit
+            }
+            return
+        }
         val review = s.pendingCropReview
         when (intent) {
-            InitializeGatewayHealth -> checkHealth()
+            Logout -> logout()
             is UpdateSafeAreaInsets -> mutable.value = s.copy(chrome = s.chrome.copy(safeAreaInsets = intent.insets))
             is UpdateCaptureGuide -> mutable.value = s.copy(captureGuide = intent.frame)
             is ToggleFlashMode -> mutable.value = s.copy(flashMode = intent.flashMode)
@@ -120,7 +257,12 @@ class PortraitWorkspaceViewModel(
         }
     }
 
-    private fun clearPaper(keep: RawCapturedImageRef? = null) {
+    private fun clearPaper(
+        keep: RawCapturedImageRef? = null,
+        phase: PortraitWorkspacePhase = CAPTURE_GUIDE,
+        user: AuthUserDto? = currentState.currentUser,
+        authError: String? = null,
+    ) {
         activeTaskJob?.cancel()
         exportJob?.cancel()
         polling?.cancel()
@@ -129,18 +271,20 @@ class PortraitWorkspaceViewModel(
         composer.releaseBitmaps()
         engine.setGestureMode(GestureArbitrationMode.IDLE)
         engine.resetAllStrokes()
+        lastAdjustment = PreUploadEditAdjustment()
         val s = currentState
         mutable.value = PortraitWorkspaceUiState(
+            phase = phase, currentUser = user, authErrorMessage = authError, gatewayBaseUrl = settings.gatewayBaseUrl,
             uploadConstraints = s.uploadConstraints, gatewayStatus = s.gatewayStatus, flashMode = s.flashMode,
             chrome = PortraitChromeState(safeAreaInsets = s.chrome.safeAreaInsets),
             recovery = BackgroundRecoveryState(isAppInBackground = s.recovery.isAppInBackground),
         )
     }
 
-    private class GatewayFailure(val detail: ApiErrorDto) : Exception()
+    private class GatewayFailure(val result: GatewayResult.Failure) : Exception()
     private fun <T> GatewayResult<T>.value(): T = when (this) {
         is GatewayResult.Success -> data
-        is GatewayResult.Failure -> throw GatewayFailure(error)
+        is GatewayResult.Failure -> throw GatewayFailure(this)
     }
 
     private fun showError(error: ApiErrorDto) {
@@ -152,10 +296,12 @@ class PortraitWorkspaceViewModel(
     private fun runOperation(block: suspend CoroutineScope.() -> Unit): Job = viewModelScope.launch(dispatcher) {
         try {
             block()
+        } catch (e: GatewayFailure) {
+            ensureActive()
+            if (!handleUnauthorized(e.result)) showError(e.result.error)
         } catch (e: Exception) {
             ensureActive()
-            val error = (e as? GatewayFailure)?.detail ?: ApiErrorDto("IMAGE_ERROR", "无法处理图片，请重新选图或重试。", true)
-            showError(error)
+            showError(ApiErrorDto("IMAGE_ERROR", "无法处理图片，请重新选图或重试。", true))
         }
     }
 
@@ -207,6 +353,7 @@ class PortraitWorkspaceViewModel(
                     else -> continueRecovery(gatewaySnapshot, id)
                 }
                 is GatewayResult.Failure -> {
+                    if (handleUnauthorized(result)) return@runOperation
                     if (result.httpStatusCode != null) {
                         finishPostError(result.error)
                     } else if (currentState.lastResponse == null) {
@@ -246,6 +393,7 @@ class PortraitWorkspaceViewModel(
                     loadResult(gatewaySnapshot, result.data)
                 }
                 is GatewayResult.Failure -> {
+                    if (handleUnauthorized(result)) return@runOperation
                     // The task may only become visible once the POST finishes.
                     if (postingTaskId == id) {
                         mutable.value = currentState.copy(phase = ERASING)
@@ -279,6 +427,7 @@ class PortraitWorkspaceViewModel(
                         else -> latest = pending
                     }
                     is GatewayResult.Failure -> {
+                        if (result.isUnauthorized()) return@withTimeoutOrNull result
                         latest = result
                         if (!result.error.retryable && !result.isTaskMissing()) break
                     }

@@ -7,14 +7,48 @@ Security boundary:
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
-from typing import Any
+from dataclasses import asdict, dataclass, field
+from typing import Any, Literal
 
+from paper_eraser.domain.auth import AuthUser
+from paper_eraser.domain.enums import AuthRole
 from paper_eraser.domain.models import (
     CanonicalCoordinateSpace,
     ClientUploadConstraints,
     EraseTaskResult,
 )
+
+
+@dataclass(frozen=True, slots=True)
+class AuthUserDTO:
+    id: str
+    username: str
+    role: AuthRole
+    is_active: bool
+
+    @classmethod
+    def from_domain(cls, user: AuthUser) -> AuthUserDTO:
+        return cls(user.id, user.username, user.role, user.is_active)
+
+
+@dataclass(frozen=True, slots=True)
+class AuthSessionDTO:
+    access_token: str = field(repr=False)
+    token_type: Literal["bearer"]
+    expires_at_epoch_s: int
+    user: AuthUserDTO
+
+
+@dataclass(frozen=True, slots=True)
+class LoginRequestDTO:
+    username: str
+    password: str = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class InviteLoginRequestDTO:
+    invite_code: str = field(repr=False)
+    device_label: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

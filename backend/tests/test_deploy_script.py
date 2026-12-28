@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import secrets
 import shlex
 import shutil
 import subprocess
@@ -12,13 +13,14 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-BASE_URL = "http://127.0.0.1:8080/paper-eraser"
+BASE_URL = "https://paper-eraser.example.test/paper-eraser"
 ORIGINAL_CADDY = ":80 {\n\treverse_proxy api:3000\n}\n"
 ENV_FIXTURE = (
     "APP_ENV=production\nERASER_PROVIDER=textin\nAPI_ROOT_PATH=/paper-eraser\n"
     f"PUBLIC_BASE_URL={BASE_URL}\n"
     "TEXTIN_APP_ID=offline-app\nTEXTIN_SECRET_CODE=offline-secret\n"
     "GATEWAY_ACCESS_TOKEN=offline-gateway-fixture\n"
+    f"AUTH_JWT_SECRET={secrets.token_hex(32)}\n"
 )
 
 # All subprocesses stay in the fixture. The flock shim locks the inherited
@@ -186,12 +188,12 @@ class TestDeployScript(unittest.TestCase):
             "DEPLOY_TEST_RSYNC": real_rsync,
         }
 
-    def deploy(self, mode: str = "", *, init: bool = False) -> subprocess.CompletedProcess[str]:
+    def deploy(self, mode: str = "", *flags: str, init: bool = False) -> subprocess.CompletedProcess[str]:
         args = ["bash", str(self.script), "--host", "offline.test", "--remote-dir", str(self.remote)]
         if init:
             args.append("--init-env-from-local")
         return subprocess.run(
-            args, env=self.env | {"DEPLOY_TEST_MODE": mode}, text=True,
+            args + list(flags), env=self.env | {"DEPLOY_TEST_MODE": mode}, text=True,
             capture_output=True, timeout=20, check=False,
         )
 
@@ -208,28 +210,82 @@ class TestDeployScript(unittest.TestCase):
         self.assertIn("handle_path /paper-eraser/*", self.caddy.read_text())
         self.assertEqual(self.events()[-3:], ["compare-caddy", "reload", "proxy-health"])
 
-    def test_initializer_writes_random_token_without_printing_it(self) -> None:
+    def test_initializer_writes_random_secrets_without_printing_them(self) -> None:
         self.remote_env.unlink()
         result = self.deploy(init=True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        token = next(
-            line.split("=", 1)[1] for line in self.remote_env.read_text().splitlines()
-            if line.startswith("GATEWAY_ACCESS_TOKEN=")
+        env = dict(
+            line.split("=", 1) for line in self.remote_env.read_text().splitlines()
+            if line and not line.startswith("#")
         )
-        self.assertRegex(token, r"^[0-9a-f]{64}$")
+        for key in ("GATEWAY_ACCESS_TOKEN", "AUTH_JWT_SECRET"):
+            self.assertRegex(env[key], r"^[0-9a-f]{64}$")
+            self.assertNotIn(env[key], result.stdout + result.stderr)
+        self.assertNotEqual(env["GATEWAY_ACCESS_TOKEN"], env["AUTH_JWT_SECRET"])
+        self.assertEqual(env["PUBLIC_BASE_URL"], "http://47.105.114.38/paper-eraser")
         self.assertEqual(self.remote_env.stat().st_mode & 0o777, 0o600)
-        self.assertNotIn(token, result.stdout + result.stderr)
 
-    def test_preflight_rejects_missing_token_or_public_base(self) -> None:
-        for key in ("GATEWAY_ACCESS_TOKEN", "PUBLIC_BASE_URL"):
-            with self.subTest(key=key):
+    def test_preflight_rejects_missing_or_invalid_auth_or_public_base(self) -> None:
+        for key, value in (
+            ("GATEWAY_ACCESS_TOKEN", ""),
+            ("GATEWAY_ACCESS_TOKEN", "x" * 15),
+            ("AUTH_JWT_SECRET", ""),
+            ("AUTH_JWT_SECRET", "x" * 31),
+            ("PUBLIC_BASE_URL", ""),
+        ):
+            with self.subTest(key=key, value_length=len(value)):
                 self.remote_env.write_text(
                     "\n".join(line for line in ENV_FIXTURE.splitlines() if not line.startswith(key))
+                    + f"\n{key}={value}\n"
                 )
                 result = self.deploy()
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(key, result.stderr)
         self.assertNotIn("build", self.events())
+
+    def test_public_preflight_rejects_loopback_and_emulator_by_default(self) -> None:
+        for host in ("127.0.0.1", "localhost", "[::1]", "10.0.2.2", "127.1"):
+            with self.subTest(host=host):
+                loopback = f"http://{host}:8080/paper-eraser"
+                self.remote_env.write_text(ENV_FIXTURE.replace(BASE_URL, loopback))
+                result = self.deploy()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("--allow-loopback-public-url", result.stderr)
+        self.assertNotIn("build", self.events())
+
+    def test_public_preflight_allows_explicit_loopback_override(self) -> None:
+        loopback = "http://127.0.0.1:8080/paper-eraser"
+        flags = ("--public-base-url", loopback)
+        rejected = self.deploy("", *flags)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertEqual(self.remote_env.read_text(), ENV_FIXTURE)
+        allowed = self.deploy("", *flags, "--allow-loopback-public-url")
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+        self.assertTrue(self.remote_env.read_text().endswith(f"PUBLIC_BASE_URL={loopback}\n"))
+
+    def test_initializer_upgrades_existing_env_idempotently(self) -> None:
+        legacy = "".join(
+            line for line in ENV_FIXTURE.splitlines(keepends=True)
+            if not line.startswith("AUTH_JWT_SECRET=")
+        )
+        self.remote_env.write_text(legacy.replace(BASE_URL, "http://localhost/paper-eraser"))
+        original = self.remote_env.read_text()
+        public_url = "https://new.example.test/paper-eraser"
+        for attempt in range(2):
+            result = self.deploy("", "--public-base-url", public_url, init=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            content = self.remote_env.read_text()
+            env = dict(line.split("=", 1) for line in content.splitlines())
+            self.assertEqual(env["PUBLIC_BASE_URL"], public_url)
+            self.assertRegex(env["AUTH_JWT_SECRET"], r"^[0-9a-f]{64}$")
+            for key in ("TEXTIN_APP_ID", "TEXTIN_SECRET_CODE", "GATEWAY_ACCESS_TOKEN", "AUTH_JWT_SECRET"):
+                self.assertNotIn(env[key], result.stdout + result.stderr)
+            self.assertEqual(self.remote_env.stat().st_mode & 0o777, 0o600)
+            if attempt == 0:
+                self.assertTrue(content.startswith(original))
+                migrated = content
+            else:
+                self.assertEqual(content, migrated)
 
     def test_stale_caddy_bind_mount_fails_before_build(self) -> None:
         result = self.deploy("stale-content")

@@ -52,7 +52,7 @@ class RawEraseStrategy:
 
         if request.task_id is not None and self._task_store is not None:
             try:
-                self._task_store.get_task_result(request.task_id)
+                self._task_store.get_task_result(request.task_id, allow_cross_owner=True)
             except TaskNotFoundError:
                 pass
             else:
@@ -67,6 +67,7 @@ class RawEraseStrategy:
             original_artifact_id = self._artifact_store.save(
                 request.image,
                 category="original",
+                owner_user_id=request.owner_user_id,
             )
             saved_artifact_ids.append(original_artifact_id)
 
@@ -78,6 +79,7 @@ class RawEraseStrategy:
             preprocessed_artifact_id = self._artifact_store.save(
                 preprocess_result.image,
                 category="preprocessed",
+                owner_user_id=request.owner_user_id,
             )
             saved_artifact_ids.append(preprocessed_artifact_id)
 
@@ -86,6 +88,7 @@ class RawEraseStrategy:
             erased_artifact_id = self._artifact_store.save(
                 erase_output.image,
                 category="erased",
+                owner_user_id=request.owner_user_id,
             )
             saved_artifact_ids.append(erased_artifact_id)
         except Exception:
@@ -115,9 +118,15 @@ class RawEraseStrategy:
             preprocess_duration_ms=preprocess_result.duration_ms,
             provider_duration_ms=erase_output.provider_duration_ms,
             total_duration_ms=total_duration_ms,
+            owner_user_id=request.owner_user_id,
         )
         if self._task_store is not None:
-            self._task_store.save_task_result(result)
+            try:
+                self._task_store.save_task_result(result, allow_overwrite=False)
+            except Exception:
+                for artifact_id in saved_artifact_ids:
+                    self._artifact_store.delete(artifact_id)
+                raise
         return result
 
 
@@ -167,8 +176,12 @@ class ErasePipeline:
         strategy = self._registry.resolve(request.mode)
         return strategy.run(request)
 
-    def get_task_result(self, task_id: str) -> EraseTaskResult:
+    def get_task_result(
+        self, task_id: str, *, owner_user_id: str | None = None, allow_cross_owner: bool = False,
+    ) -> EraseTaskResult:
         """Recover an ephemeral task result by ID (for mobile background resume)."""
         if self._task_store is None:
             raise TaskNotFoundError(task_id)
-        return self._task_store.get_task_result(task_id)
+        return self._task_store.get_task_result(
+            task_id, owner_user_id=owner_user_id, allow_cross_owner=allow_cross_owner,
+        )

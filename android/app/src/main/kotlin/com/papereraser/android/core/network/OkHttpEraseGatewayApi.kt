@@ -5,8 +5,12 @@ import com.papereraser.android.core.config.GatewaySettings
 import com.papereraser.android.core.config.normalizeGatewayHeader
 import com.papereraser.android.core.config.validateGatewayTarget
 import com.papereraser.android.core.model.ApiErrorDto
+import com.papereraser.android.core.model.AuthSessionDto
+import com.papereraser.android.core.model.AuthUserDto
 import com.papereraser.android.core.model.EraseResponseDto
 import com.papereraser.android.core.model.HealthStatusDto
+import com.papereraser.android.core.model.InviteLoginRequestDto
+import com.papereraser.android.core.model.LoginRequestDto
 import java.io.IOException
 import java.util.concurrent.TimeUnit.MILLISECONDS
 import kotlin.coroutines.resume
@@ -29,12 +33,14 @@ import org.json.JSONException
 class OkHttpEraseGatewayApi(
     private val endpoint: GatewayEndpointConfig,
     headerValue: String? = null,
+    bearerToken: String? = null,
 ) : EraseGatewayApi {
     constructor(settings: GatewaySettings) : this(settings.endpoint, settings.headerValue)
 
     private val apiBase = endpoint.normalizedApiBaseUrl.toHttpUrl()
     private val apiBasePath = apiBase.encodedPath.trimEnd('/') + "/"
     private val credential = normalizeGatewayHeader(headerValue)
+    private val sessionBearer = normalizeGatewayHeader(bearerToken)
     private val healthUrl = apiBase.newBuilder().addPathSegment("health").build()
 
     /** Reuse this client to load artifacts with the same origin and redirect checks. */
@@ -54,6 +60,28 @@ class OkHttpEraseGatewayApi(
 
     override suspend fun checkHealth(): GatewayResult<HealthStatusDto> =
         execute(Request.Builder().url(healthUrl).build()) { GatewayJsonCodec.decodeHealthStatus(it.jsonText()) }
+
+    override fun withSessionBearer(bearerToken: String?): EraseGatewayApi =
+        if (bearerToken == sessionBearer) this else OkHttpEraseGatewayApi(endpoint, credential, bearerToken)
+
+    override suspend fun loginWithPassword(request: LoginRequestDto): GatewayResult<AuthSessionDto> =
+        postLogin("login", GatewayJsonCodec.encodeLoginRequest(request))
+
+    override suspend fun loginWithInviteCode(request: InviteLoginRequestDto): GatewayResult<AuthSessionDto> =
+        postLogin("invite", GatewayJsonCodec.encodeInviteLoginRequest(request))
+
+    private suspend fun postLogin(path: String, json: String): GatewayResult<AuthSessionDto> =
+        execute(Request.Builder().url(authUrl(path)).post(json.toRequestBody(JSON)).build()) {
+            GatewayJsonCodec.decodeAuthSession(it.jsonText())
+        }
+
+    override suspend fun fetchCurrentUser(): GatewayResult<AuthUserDto> =
+        execute(Request.Builder().url(authUrl("me")).build()) { GatewayJsonCodec.decodeAuthUser(it.jsonText()) }
+
+    override suspend fun logout(): GatewayResult<Unit> =
+        execute(Request.Builder().url(authUrl("logout")).post(ByteArray(0).toRequestBody()).build()) {}
+
+    private fun authUrl(path: String) = apiBase.newBuilder().addPathSegment("auth").addPathSegment(path).build()
 
     override suspend fun submitErase(request: SubmitEraseRequest) = submitErase(request) {}
 
@@ -95,6 +123,7 @@ class OkHttpEraseGatewayApi(
 
     private fun sendWithGatewayHeader(chain: Interceptor.Chain): Response {
         var request = chain.request()
+        var withinGateway = true
         repeat(MAX_REDIRECTS + 1) { attempt ->
             val url = request.url
             try {
@@ -102,11 +131,14 @@ class OkHttpEraseGatewayApi(
             } catch (_: IllegalArgumentException) {
                 throw IOException("Invalid gateway request URL.")
             }
-            val builder = request.newBuilder().removeHeader(GATEWAY_HEADER)
-            if (credential != null && url.sameOrigin(apiBase) && url.encodedPath.startsWith(apiBasePath) &&
-                PROTECTED_ROUTE.matches(url.encodedPath.removePrefix(apiBasePath))
-            ) {
-                builder.header(GATEWAY_HEADER, credential)
+            val builder = request.newBuilder().removeHeader(GATEWAY_HEADER).removeHeader(AUTHORIZATION)
+            // A redirected request cannot regain credentials after leaving the gateway.
+            withinGateway = withinGateway && url.sameOrigin(apiBase) && url.encodedPath.startsWith(apiBasePath)
+            if (withinGateway && PROTECTED_ROUTE.matches(url.encodedPath.removePrefix(apiBasePath))) {
+                when {
+                    sessionBearer != null -> builder.header(AUTHORIZATION, "Bearer $sessionBearer")
+                    credential != null -> builder.header(GATEWAY_HEADER, credential)
+                }
             }
             val response = chain.proceed(builder.build())
             val location = response.header("Location")
@@ -114,7 +146,7 @@ class OkHttpEraseGatewayApi(
             val nextUrl = url.resolve(location) ?: return response
             response.close()
             if (attempt == MAX_REDIRECTS) throw IOException("Too many gateway redirects.")
-            request = request.newBuilder().url(nextUrl).removeHeader("Authorization").build()
+            request = request.newBuilder().url(nextUrl).build()
         }
         error("Redirect limit must be reached.")
     }
@@ -195,12 +227,14 @@ class OkHttpEraseGatewayApi(
         scheme == other.scheme && host == other.host && port == other.port
 
     private companion object {
+        const val AUTHORIZATION = "Authorization"
         const val GATEWAY_HEADER = "X-Paper-Eraser-Token"
+        val JSON = "application/json".toMediaType()
         const val MAX_REDIRECTS = 5
         const val MAX_JSON_BYTES = 2L * 1024 * 1024
         const val MAX_ARTIFACT_BYTES = 24L * 1024 * 1024
         val REDIRECT_CODES = setOf(301, 302, 303, 307, 308)
-        val PROTECTED_ROUTE = Regex("erase|(?:tasks|artifacts)/[A-Za-z0-9_-]+")
+        val PROTECTED_ROUTE = Regex("erase|(?:tasks|artifacts)/[A-Za-z0-9_-]+|auth/(?:me|logout)")
         val TASK_ID = Regex("[A-Za-z0-9_-]{1,64}")
     }
 }

@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -28,6 +29,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
@@ -56,6 +58,7 @@ fun CaptureScreen(state: PortraitWorkspaceUiState, send: (PortraitWorkspaceInten
     var busy by remember { mutableStateOf(false) }
     var unavailable by remember { mutableStateOf(false) }
     var failed by remember { mutableStateOf(false) }
+    var showMenu by remember { mutableStateOf(false) }
     var camera by remember { mutableStateOf<LifecycleCameraController?>(null) }
     val permission = rememberLauncherForActivityResult(RequestPermission()) { granted = it }
     fun accept(ref: RawCapturedImageRef) {
@@ -101,7 +104,11 @@ fun CaptureScreen(state: PortraitWorkspaceUiState, send: (PortraitWorkspaceInten
     }
     Column(Modifier.fillMaxSize().padding(horizontal = 16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text("试卷擦除", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+            Column(Modifier.weight(1f)) {
+                Text("试卷擦除", style = MaterialTheme.typography.titleLarge)
+                Text(state.currentUser?.username ?: "已登录", maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
             TextButton(enabled = camera != null, onClick = {
                 send(ToggleFlashMode(FlashMode.entries[(state.flashMode.ordinal + 1) % FlashMode.entries.size]))
             }) {
@@ -111,7 +118,16 @@ fun CaptureScreen(state: PortraitWorkspaceUiState, send: (PortraitWorkspaceInten
                     FlashMode.OFF -> "闪光关"
                 })
             }
-            IconButton(settings) { Icon(Icons.Default.Settings, "网关设置") }
+            IconButton({ send(Logout) }) { Icon(Icons.AutoMirrored.Filled.Logout, "退出登录") }
+            Box {
+                IconButton({ showMenu = true }) { Icon(Icons.Default.MoreVert, "更多选项") }
+                DropdownMenu(showMenu, { showMenu = false }) {
+                    DropdownMenuItem(text = { Text("服务器设置") }, onClick = {
+                        showMenu = false
+                        settings()
+                    })
+                }
+            }
         }
         Box(Modifier.weight(1f).fillMaxWidth().clip(RoundedCornerShape(24.dp))
             .background(MaterialTheme.colorScheme.surfaceContainerHigh), contentAlignment = Alignment.Center) {

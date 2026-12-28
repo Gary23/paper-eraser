@@ -7,6 +7,7 @@ import com.papereraser.android.core.network.*
 import com.papereraser.android.feature.editor.*
 import com.papereraser.android.feature.workspace.PortraitWorkspaceIntent.*
 import com.papereraser.android.feature.workspace.PortraitWorkspacePhase.*
+import java.util.UUID
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.*
@@ -17,9 +18,17 @@ import org.junit.Test
 class PortraitWorkspaceViewModelTest {
     private val image = RawCapturedImageRef("content://local/paper", ImageFormat.HEIC, "page.heic")
 
-    private class Fixture(scope: TestScope) : EraseGatewayApi, PreUploadImagePreparer, FallbackLayerComposer,
+    private class Fixture(
+        scope: TestScope,
+        initialSession: PersistedAuthSession? = testSession(),
+        initialSettings: GatewaySettings = GatewaySettings(),
+    ) : EraseGatewayApi, PreUploadImagePreparer, FallbackLayerComposer,
         PaperExportPort, GatewaySettingsStore {
         val calls = mutableListOf<String>()
+        val authCalls = mutableListOf<String>()
+        val discarded = mutableListOf<RawCapturedImageRef>()
+        var healthChecks = 0
+        var bitmapReleases = 0
         val requests = mutableListOf<SubmitEraseRequest>()
         var adjustment: PreUploadEditAdjustment? = null
         var uploaded: CompletableDeferred<Unit>? = null
@@ -28,22 +37,64 @@ class PortraitWorkspaceViewModelTest {
         var stalled = false
         var missing = false
         var postFailure: GatewayResult.Failure? = null
+        var taskFailure: GatewayResult.Failure? = null
         var downloadFailure: GatewayResult.Failure? = null
         var downloadGate: CompletableDeferred<Unit>? = null
         var postCancelled = false
         var recoveryCancelled = false
         var nextGateway: EraseGatewayApi = this
         var exported: List<BrushStroke>? = null
-        var saved = GatewaySettings()
+        var saved = initialSettings
         var reloaded = false
-        val vm = PortraitWorkspaceViewModel(this, this, this, DefaultManualFallbackCanvasEngine(), this, this,
+        var persisted = initialSession
+        var activeBearer: String? = null
+        var meFailure: GatewayResult.Failure? = null
+        var logoutFailure: GatewayResult.Failure? = null
+        var loginFailure: GatewayResult.Failure? = null
+        var loginGate: CompletableDeferred<Unit>? = null
+        val issued = testSession()
+        var submittedLogin: LoginRequestDto? = null
+        var submittedInvite: InviteLoginRequestDto? = null
+        val sessionStore = object : AuthSessionStore {
+            override fun load() = persisted
+            override fun save(session: PersistedAuthSession) { persisted = session }
+            override fun clear() { persisted = null }
+        }
+        val vm = PortraitWorkspaceViewModel(this, this, this, DefaultManualFallbackCanvasEngine(), sessionStore, this, this,
             gatewayFactory = { reloaded = true; nextGateway }, dispatcher = StandardTestDispatcher(scope.testScheduler),
-            recoveryDelaysMs = listOf(0L, 10L, 20L, 30L, 40L))
+            recoveryDelaysMs = listOf(0L, 10L, 20L, 30L, 40L),
+            discardCapture = { discarded += it }, nowEpochSeconds = { NOW })
         val state get() = vm.currentState
         override fun load() = saved
         override fun save(settings: GatewaySettings) { saved = settings }
+        override fun withSessionBearer(bearerToken: String?): EraseGatewayApi {
+            activeBearer = bearerToken
+            return this
+        }
+        override suspend fun loginWithPassword(request: LoginRequestDto): GatewayResult<AuthSessionDto> {
+            authCalls += "login"
+            submittedLogin = request
+            return loginResult()
+        }
+        override suspend fun loginWithInviteCode(request: InviteLoginRequestDto): GatewayResult<AuthSessionDto> {
+            authCalls += "invite"
+            submittedInvite = request
+            return loginResult()
+        }
+        private suspend fun loginResult(): GatewayResult<AuthSessionDto> {
+            loginGate?.await()
+            return loginFailure ?: GatewayResult.Success(AuthSessionDto(issued.bearerToken, "bearer", issued.expiresAtEpochS, issued.user))
+        }
+        override suspend fun fetchCurrentUser(): GatewayResult<AuthUserDto> {
+            authCalls += "me"
+            return meFailure ?: GatewayResult.Success(persisted?.user ?: issued.user)
+        }
+        override suspend fun logout(): GatewayResult<Unit> {
+            authCalls += "logout"
+            return logoutFailure ?: GatewayResult.Success(Unit)
+        }
         override suspend fun checkHealth(): GatewayResult<HealthStatusDto> {
-            calls += "health"
+            healthChecks++
             return GatewayResult.Success(HealthStatusDto("ok", listOf(EraseMode.RAW_ERASE), "fake", "/",
                 ClientUploadConstraintsDto(recommendedMaxLongEdgePx = 1024)))
         }
@@ -77,6 +128,7 @@ class PortraitWorkspaceViewModelTest {
         override suspend fun getTaskResult(taskId: String): GatewayResult<EraseResponseDto> {
             calls += "recover"
             assertEquals(requests.last().clientTaskId, taskId)
+            taskFailure?.let { return it }
             if (stalled) {
                 try {
                     awaitCancellation()
@@ -108,7 +160,7 @@ class PortraitWorkspaceViewModelTest {
         }
         override fun renderFrame(strokes: List<BrushStroke>, viewport: ViewportTransform,
             comparisonMode: ComparisonMode, showingOriginal: Boolean) = Unit
-        override fun releaseBitmaps() = Unit
+        override fun releaseBitmaps() { bitmapReleases++ }
         override suspend fun exportFlattenedComposite(
             strokes: List<BrushStroke>, options: ExportCompositeOptions,
         ): ExportedPaperAsset {
@@ -119,6 +171,205 @@ class PortraitWorkspaceViewModelTest {
             assertEquals(ExportTarget.MEDIA_STORE_GALLERY, target)
             return ExportOutcome.SavedToGallery("content://local/out")
         }
+    }
+
+    @Test fun coldStartWithoutSessionOrWithExpiredSessionRequiresLogin() = runTest {
+        val missing = Fixture(this, initialSession = null)
+        val expired = Fixture(this, initialSession = testSession().copy(expiresAtEpochS = NOW))
+        missing.vm.dispatch(SubmitCapturedImage(image))
+        missing.vm.dispatch(ReturnToCapture)
+        advanceUntilIdle()
+        assertEquals(LOGIN, missing.state.phase)
+        assertEquals(listOf(image), missing.discarded)
+        assertTrue(missing.calls.isEmpty())
+        assertEquals(0, missing.healthChecks)
+        assertEquals(LOGIN, expired.state.phase)
+        assertEquals(EXPIRED_MESSAGE, expired.state.authErrorMessage)
+        assertNull(expired.persisted)
+    }
+
+    @Test fun expiredSessionClearsSavedOperatorCredentialBeforeColdStart() = runTest {
+        val expired = Fixture(
+            this,
+            initialSession = testSession().copy(expiresAtEpochS = NOW),
+            initialSettings = GatewaySettings(headerValue = UUID.randomUUID().toString()),
+        )
+        advanceUntilIdle()
+        assertExpired(expired)
+        assertNull(expired.saved.headerValue)
+        assertTrue(expired.authCalls.isEmpty())
+        val restart = Fixture(this, initialSession = expired.persisted, initialSettings = expired.saved)
+        assertEquals(LOGIN, restart.state.phase)
+    }
+
+    @Test fun coldStartKeepsValidSessionWhenUserVerificationIsTemporarilyUnavailable() = runTest {
+        val session = testSession()
+        for (failure in listOf(
+            GatewayResult.Failure(ApiErrorDto("NETWORK_ERROR", "offline", true)),
+            GatewayResult.Failure(ApiErrorDto("SERVICE_UNAVAILABLE", "unavailable", true), 503),
+        )) {
+            val f = Fixture(this, initialSession = session)
+            f.meFailure = failure
+            advanceUntilIdle()
+            assertEquals(listOf("me"), f.authCalls)
+            assertEquals(CAPTURE_GUIDE, f.state.phase)
+            assertEquals(session, f.persisted)
+            assertEquals(session.bearerToken, f.activeBearer)
+            assertEquals(session.user, f.state.currentUser)
+        }
+    }
+
+    @Test fun unauthorizedSessionClearsSavedOperatorCredentialBeforeRestart() = runTest {
+        val f = Fixture(this, initialSettings = GatewaySettings(headerValue = UUID.randomUUID().toString()))
+        f.meFailure = unauthorized()
+        advanceUntilIdle()
+        assertExpired(f)
+        assertNull(f.saved.headerValue)
+        val restart = Fixture(this, initialSession = f.persisted, initialSettings = f.saved)
+        assertEquals(LOGIN, restart.state.phase)
+    }
+
+    @Test fun coldStartRestoresSessionAndVerifiesUser() = runTest {
+        val session = testSession()
+        val f = Fixture(this, initialSession = session)
+        assertEquals(CAPTURE_GUIDE, f.state.phase)
+        assertEquals(session.user, f.state.currentUser)
+        assertEquals(session.bearerToken, f.activeBearer)
+        advanceUntilIdle()
+        assertEquals(listOf("me"), f.authCalls)
+        assertEquals(1, f.healthChecks)
+    }
+
+    @Test fun passwordAndInviteLoginsPersistSessionAndEnterWorkspace() = runTest {
+        val input = UUID.randomUUID().toString()
+        val password = Fixture(this, initialSession = null)
+        val invite = Fixture(this, initialSession = null)
+        password.vm.dispatch(LoginWithPassword(" admin ", input))
+        invite.vm.dispatch(LoginWithInviteCode(" $input ", "Tablet"))
+        assertTrue(password.state.isSubmittingAuth)
+        assertTrue(invite.state.isSubmittingAuth)
+        password.vm.dispatch(LoginWithPassword("ignored", input))
+        advanceUntilIdle()
+        assertEquals(LoginRequestDto("admin", input), password.submittedLogin)
+        assertEquals(InviteLoginRequestDto(input, "Tablet"), invite.submittedInvite)
+        assertEquals(listOf("login"), password.authCalls)
+        for (f in listOf(password, invite)) {
+            assertEquals(CAPTURE_GUIDE, f.state.phase)
+            assertEquals(f.issued, f.persisted)
+            assertEquals(f.issued.bearerToken, f.activeBearer)
+            assertEquals(f.issued.user, f.state.currentUser)
+            assertEquals(1, f.healthChecks)
+            assertFalse(f.state.isSubmittingAuth)
+        }
+    }
+
+    @Test fun loginFailuresKeepUserOnLoginAndShowLocalizedMessages() = runTest {
+        val f = Fixture(this, initialSession = null)
+        val input = UUID.randomUUID().toString()
+        f.loginFailure = unauthorized()
+        f.vm.dispatch(LoginWithPassword("admin", input))
+        advanceUntilIdle()
+        assertEquals("用户名或密码错误", f.state.authErrorMessage)
+        f.vm.dispatch(ClearAuthError)
+        assertNull(f.state.authErrorMessage)
+        f.vm.dispatch(LoginWithInviteCode(input))
+        advanceUntilIdle()
+        assertEquals("邀请码无效或已失效", f.state.authErrorMessage)
+        f.loginFailure = GatewayResult.Failure(ApiErrorDto("RATE_LIMITED", "slow down", true), 429)
+        f.vm.dispatch(LoginWithInviteCode(input))
+        advanceUntilIdle()
+        assertEquals("登录尝试过于频繁，请稍后重试", f.state.authErrorMessage)
+        assertEquals(LOGIN, f.state.phase)
+        assertFalse(f.state.isSubmittingAuth)
+        assertNull(f.persisted)
+    }
+
+    @Test fun unauthorizedMeCancelsInProgressUploadAndClearsSession() = runTest {
+        val f = Fixture(this)
+        f.meFailure = unauthorized()
+        f.vm.dispatch(SubmitCapturedImage(image))
+        advanceUntilIdle()
+        assertExpired(f)
+        assertEquals(listOf(image), f.discarded)
+        assertTrue(f.calls.isEmpty())
+    }
+
+    @Test fun unauthorizedEraseAndArtifactResponsesClearSessionAndPaper() = runTest {
+        val erase = Fixture(this)
+        val download = Fixture(this)
+        erase.postFailure = GatewayResult.Failure(ApiErrorDto("HTTP_401", "proxy", false), 401)
+        download.downloadFailure = unauthorized()
+        erase.vm.dispatch(SubmitCapturedImage(image))
+        download.vm.dispatch(SubmitCapturedImage(image))
+        advanceUntilIdle()
+        for (f in listOf(erase, download)) {
+            assertExpired(f)
+            assertEquals(listOf(image), f.discarded)
+            assertEquals(2, f.bitmapReleases)
+            assertFalse("bind" in f.calls)
+        }
+        assertEquals(listOf("prepare", "submit", "clean"), download.calls)
+    }
+
+    @Test fun unauthorizedTaskCancelsActiveUploadAndStopsPolling() = runTest {
+        val f = Fixture(this)
+        f.uploaded = CompletableDeferred()
+        f.taskFailure = GatewayResult.Failure(ApiErrorDto("UNAUTHORIZED", "expired", true))
+        f.vm.dispatch(SubmitCapturedImage(image))
+        runCurrent()
+        f.vm.dispatch(OnAppBackgrounded)
+        f.vm.dispatch(OnAppResumed)
+        advanceUntilIdle()
+        assertExpired(f)
+        assertTrue(f.postCancelled)
+        assertEquals(1, f.calls.count { it == "recover" })
+    }
+
+    @Test fun logoutClearsSessionImmediatelyEvenWhenGatewayLogoutFails() = runTest {
+        val f = Fixture(this)
+        f.logoutFailure = GatewayResult.Failure(ApiErrorDto("NETWORK_ERROR", "offline", true))
+        f.vm.dispatch(SubmitCapturedImage(image))
+        advanceUntilIdle()
+        assertEquals(FALLBACK_EDITING, f.state.phase)
+        f.vm.dispatch(Logout)
+        assertEquals(LOGIN, f.state.phase)
+        assertNull(f.persisted)
+        assertNull(f.activeBearer)
+        assertNull(f.state.canvasDocument)
+        assertNull(f.state.currentUser)
+        assertEquals(listOf(image), f.discarded)
+        advanceUntilIdle()
+        assertEquals(listOf("me", "logout"), f.authCalls)
+    }
+
+    @Test fun developerCredentialAllowsStartupAndIsClearedOnLogout() = runTest {
+        val settings = GatewaySettings(headerValue = UUID.randomUUID().toString())
+        val f = Fixture(this, initialSession = null, initialSettings = settings)
+        assertEquals(CAPTURE_GUIDE, f.state.phase)
+        advanceUntilIdle()
+        assertEquals(listOf("me"), f.authCalls)
+        assertEquals(f.issued.user, f.state.currentUser)
+        assertNull(f.activeBearer)
+        f.vm.dispatch(Logout)
+        advanceUntilIdle()
+        assertEquals(LOGIN, f.state.phase)
+        assertNull(f.saved.headerValue)
+    }
+
+    @Test fun switchingServerCancelsLoginAndKeepsLateResultOutOfSessionStore() = runTest {
+        val f = Fixture(this, initialSession = null)
+        f.loginGate = CompletableDeferred()
+        f.vm.dispatch(LoginWithInviteCode(UUID.randomUUID().toString()))
+        runCurrent()
+        f.vm.saveSettings(GatewaySettings("HTTPS://example.org:443/new/"))
+        f.loginGate!!.complete(Unit)
+        advanceUntilIdle()
+        assertEquals(LOGIN, f.state.phase)
+        assertEquals("https://example.org/new", f.state.gatewayBaseUrl)
+        assertFalse(f.state.isSubmittingAuth)
+        assertNull(f.state.authErrorMessage)
+        assertNull(f.persisted)
+        assertNull(f.activeBearer)
     }
 
     @Test fun directSubmitSkipsReviewAndBindsBothLayersInOrder() = runTest {
@@ -343,6 +594,10 @@ class PortraitWorkspaceViewModelTest {
         f.stalled = true
         val newCalls = mutableListOf<String>()
         f.nextGateway = object : EraseGatewayApi by f {
+            override fun withSessionBearer(bearerToken: String?): EraseGatewayApi {
+                f.withSessionBearer(bearerToken)
+                return this
+            }
             override suspend fun checkHealth(): GatewayResult<HealthStatusDto> {
                 newCalls += "new health"
                 return GatewayResult.Success(HealthStatusDto("new", listOf(EraseMode.RAW_ERASE), "fake", "/",
@@ -358,7 +613,7 @@ class PortraitWorkspaceViewModelTest {
         f.vm.dispatch(OnAppBackgrounded)
         f.vm.dispatch(OnAppResumed)
         runCurrent()
-        f.vm.saveSettings(GatewaySettings("https://example.org/new"))
+        f.vm.saveSettings(GatewaySettings("https://example.org/new", UUID.randomUUID().toString()))
         f.uploaded!!.complete(Unit)
         advanceUntilIdle()
         assertTrue(f.postCancelled)
@@ -366,6 +621,8 @@ class PortraitWorkspaceViewModelTest {
         assertEquals(listOf("prepare", "submit", "recover"), f.calls)
         assertEquals(listOf("new health"), newCalls)
         assertEquals(CAPTURE_GUIDE, f.state.phase)
+        assertNull(f.persisted)
+        assertNull(f.activeBearer)
         assertNull(f.state.recovery.pendingTaskId)
         assertNull(f.state.lastResponse)
         assertEquals(900, f.state.uploadConstraints.recommendedMaxLongEdgePx)
@@ -381,20 +638,48 @@ class PortraitWorkspaceViewModelTest {
         f.vm.saveSettings(GatewaySettings("https://example.org/new"))
         f.downloadGate!!.complete(Unit)
         advanceUntilIdle()
-        assertEquals(CAPTURE_GUIDE, f.state.phase)
+        assertEquals(LOGIN, f.state.phase)
         assertNull(f.state.lastResponse)
         assertNull(f.state.canvasDocument)
-        assertEquals(listOf("prepare", "submit", "clean", "health"), f.calls)
+        assertNull(f.persisted)
+        assertNull(f.activeBearer)
+        assertEquals(listOf("prepare", "submit", "clean"), f.calls)
     }
 
     @Test fun savingSettingsRebuildsGatewayAndRefreshesConstraints() = runTest {
         val f = Fixture(this)
-        val settings = GatewaySettings("https://example.org/paper")
+        val settings = GatewaySettings("HTTP://47.105.114.38:80/paper-eraser/")
+        val existing = f.persisted
         f.vm.saveSettings(settings)
         advanceUntilIdle()
         assertSame(settings, f.saved)
         assertTrue(f.reloaded)
+        assertEquals(existing, f.persisted)
         assertEquals(1024, f.state.uploadConstraints.recommendedMaxLongEdgePx)
         assertTrue(f.state.gatewayStatus.contains("ok"))
+    }
+
+    private fun assertExpired(f: Fixture) {
+        assertEquals(LOGIN, f.state.phase)
+        assertEquals(EXPIRED_MESSAGE, f.state.authErrorMessage)
+        assertNull(f.persisted)
+        assertNull(f.activeBearer)
+        assertNull(f.state.currentUser)
+        assertNull(f.state.lastCapturedImageRef)
+        assertNull(f.state.canvasDocument)
+        assertNull(f.state.lastResponse)
+        assertNull(f.state.recovery.pendingTaskId)
+    }
+
+    private companion object {
+        const val NOW = 1_800_000_000L
+        const val EXPIRED_MESSAGE = "登录已过期或已失效，请重新登录"
+
+        fun testSession() = PersistedAuthSession(
+            UUID.randomUUID().toString(), NOW + 3_600,
+            AuthUserDto("user-1", "tester", AuthRole.TESTER, true),
+        )
+
+        fun unauthorized() = GatewayResult.Failure(ApiErrorDto("UNAUTHORIZED", "expired", false), 401)
     }
 }

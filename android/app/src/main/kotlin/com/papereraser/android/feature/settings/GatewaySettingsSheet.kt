@@ -21,6 +21,7 @@ fun GatewaySettingsSheet(initial: GatewaySettings, save: (GatewaySettings) -> Un
     var header by remember { mutableStateOf(initial.headerValue.orEmpty()) }
     var status by remember { mutableStateOf("") }
     var testing by remember { mutableStateOf(false) }
+    var advanced by remember { mutableStateOf(initial.headerValue != null) }
     val scope = rememberCoroutineScope()
     fun settings() = runCatching { GatewaySettings(url.trim(), header) }.getOrElse {
         status = "请检查网关地址和令牌格式"
@@ -29,7 +30,9 @@ fun GatewaySettingsSheet(initial: GatewaySettings, save: (GatewaySettings) -> Un
     ModalBottomSheet(dismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
         Column(Modifier.fillMaxWidth().imePadding().verticalScroll(rememberScrollState()).padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text("网关设置", style = MaterialTheme.typography.headlineSmall)
+            Text("服务器设置", style = MaterialTheme.typography.headlineSmall)
+            Text("默认服务器为 ${GatewaySettings.DEFAULT_GATEWAY_BASE_URL}",
+                style = MaterialTheme.typography.bodyMedium)
             OutlinedTextField(url, {
                 if (url == initial.gatewayBaseUrl && it != url) header = ""
                 url = it
@@ -37,10 +40,13 @@ fun GatewaySettingsSheet(initial: GatewaySettings, save: (GatewaySettings) -> Un
             }, Modifier.fillMaxWidth(), enabled = !testing, singleLine = true, label = { Text("网关地址") },
                 placeholder = { Text(GatewaySettings.DEFAULT_GATEWAY_BASE_URL) },
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri))
-            OutlinedTextField(header, { header = it }, Modifier.fillMaxWidth(), singleLine = true,
-                label = { Text("访问令牌") }, visualTransformation = PasswordVisualTransformation(),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
-            if (url.startsWith("http:", true)) Text("HTTP 会明文传输图片和令牌，仅用于可信测试环境。")
+            TextButton({ advanced = !advanced }) { Text(if (advanced) "收起高级设置" else "高级设置") }
+            if (advanced) {
+                OutlinedTextField(header, { header = it }, Modifier.fillMaxWidth(), singleLine = true,
+                    label = { Text("运维令牌（可选）") }, visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
+            }
+            if (url.startsWith("http:", true)) Text("HTTP 会明文传输登录信息和图片，仅用于可信测试环境。")
             Text("/api/v1/health · ${status.ifEmpty { "仅检查服务状态，不验证令牌" }}")
             Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween) {
                 OutlinedButton(enabled = !testing, onClick = {

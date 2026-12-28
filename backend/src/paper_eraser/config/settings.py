@@ -21,6 +21,7 @@ from paper_eraser.domain.errors import ConfigurationError
 from paper_eraser.domain.models import ClientUploadConstraints, PreprocessOptions
 
 DEFAULT_TEXTIN_ENDPOINT = "https://api.textin.com/ai/service/v1/handwritten_erase"
+DEFAULT_AUTH_DB_PATH = "tmp/paper_eraser_auth.db"
 _ROOT_PATH_SEGMENT = re.compile(r"[A-Za-z0-9._~-]+")
 
 
@@ -140,16 +141,31 @@ class AppSettings:
     gateway_access_token: str = field(default="", repr=False)
     max_in_flight_erases: int | None = None
     artifact_max_total_mb: int = 256
+    auth_jwt_secret: str = field(default="", repr=False)
+    auth_db_path: str = DEFAULT_AUTH_DB_PATH
+    auth_token_ttl_seconds: int = 604800
+    auth_rate_limit_max_attempts: int = 10
+    auth_rate_limit_window_seconds: int = 60
 
     def __post_init__(self) -> None:
         token = self.gateway_access_token.strip()
         object.__setattr__(self, "gateway_access_token", token)
-        if (
-            self.app_env.lower() == "production"
-            and self.eraser_provider == "textin"
-            and len(token) < 16
+        jwt_secret = self.auth_jwt_secret.strip()
+        object.__setattr__(self, "auth_jwt_secret", jwt_secret)
+        if self.app_env.strip().lower() == "production" and self.eraser_provider == "textin":
+            if len(token) < 16:
+                raise ConfigurationError("GATEWAY_ACCESS_TOKEN must contain at least 16 characters.")
+            if len(jwt_secret) < 32:
+                raise ConfigurationError("AUTH_JWT_SECRET must contain at least 32 characters.")
+        for name, value, minimum in (
+            ("AUTH_TOKEN_TTL_SECONDS", self.auth_token_ttl_seconds, 60),
+            ("AUTH_RATE_LIMIT_MAX_ATTEMPTS", self.auth_rate_limit_max_attempts, 1),
+            ("AUTH_RATE_LIMIT_WINDOW_SECONDS", self.auth_rate_limit_window_seconds, 1),
         ):
-            raise ConfigurationError("GATEWAY_ACCESS_TOKEN must contain at least 16 characters.")
+            if type(value) is not int or value < minimum:
+                raise ConfigurationError(f"{name} must be an integer >= {minimum}.")
+        if not self.auth_db_path.strip():
+            raise ConfigurationError("AUTH_DB_PATH must be nonempty.")
         if self.max_in_flight_erases is not None and self.max_in_flight_erases < 1:
             raise ConfigurationError("MAX_IN_FLIGHT_ERASES must be an integer >= 1.")
         if self.artifact_max_total_mb < 8:
@@ -157,9 +173,11 @@ class AppSettings:
 
     def __repr__(self) -> str:
         masked = "***" if self.gateway_access_token else "<empty>"
+        jwt_mask = "***" if self.auth_jwt_secret else "<empty>"
         return (
             f"AppSettings(app_env={self.app_env!r}, eraser_provider={self.eraser_provider!r}, "
-            f"textin={self.textin!r}, gateway_access_token={masked!r})"
+            f"textin={self.textin!r}, gateway_access_token={masked!r}, "
+            f"auth_jwt_secret={jwt_mask!r})"
         )
 
     def build_artifact_url_prefix(self, route_prefix: str = "/api/v1/artifacts") -> str:
@@ -214,5 +232,18 @@ class AppSettings:
             ),
             artifact_max_total_mb=_parse_minimum_int(
                 source.get("ARTIFACT_MAX_TOTAL_MB", "256"), "ARTIFACT_MAX_TOTAL_MB", 8
+            ),
+            auth_jwt_secret=source.get("AUTH_JWT_SECRET", ""),
+            auth_db_path=source.get("AUTH_DB_PATH", DEFAULT_AUTH_DB_PATH).strip(),
+            auth_token_ttl_seconds=_parse_minimum_int(
+                source.get("AUTH_TOKEN_TTL_SECONDS", "604800"), "AUTH_TOKEN_TTL_SECONDS", 60
+            ),
+            auth_rate_limit_max_attempts=_parse_minimum_int(
+                source.get("AUTH_RATE_LIMIT_MAX_ATTEMPTS", "10"),
+                "AUTH_RATE_LIMIT_MAX_ATTEMPTS", 1,
+            ),
+            auth_rate_limit_window_seconds=_parse_minimum_int(
+                source.get("AUTH_RATE_LIMIT_WINDOW_SECONDS", "60"),
+                "AUTH_RATE_LIMIT_WINDOW_SECONDS", 1,
             ),
         )

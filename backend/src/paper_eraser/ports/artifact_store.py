@@ -21,12 +21,16 @@ class ArtifactStore(Protocol):
     may use memory, local temp directory, or TTL-expiring object storage.
     """
 
-    def save(self, payload: ImagePayload, *, category: str) -> str:
+    def save(
+        self, payload: ImagePayload, *, category: str, owner_user_id: str | None = None,
+    ) -> str:
         """Persist an image artifact under a category tag and return its artifact_id."""
         ...
 
-    def get(self, artifact_id: str) -> ImagePayload:
-        """Retrieve an image artifact by ID or raise ``ArtifactNotFoundError``."""
+    def get(
+        self, artifact_id: str, *, owner_user_id: str | None = None, allow_cross_owner: bool = False,
+    ) -> ImagePayload:
+        """Retrieve an accessible artifact by ID or raise ``ArtifactNotFoundError``."""
         ...
 
     def delete(self, artifact_id: str) -> None:
@@ -44,12 +48,14 @@ class TaskResultStore(Protocol):
     (no persistent business database).
     """
 
-    def save_task_result(self, result: EraseTaskResult) -> None:
+    def save_task_result(self, result: EraseTaskResult, *, allow_overwrite: bool = True) -> None:
         """Store an ephemeral task result indexed by ``result.task_id``."""
         ...
 
-    def get_task_result(self, task_id: str) -> EraseTaskResult:
-        """Return the task result for ``task_id`` or raise ``TaskNotFoundError``."""
+    def get_task_result(
+        self, task_id: str, *, owner_user_id: str | None = None, allow_cross_owner: bool = False,
+    ) -> EraseTaskResult:
+        """Return the accessible task result for ``task_id`` or raise ``TaskNotFoundError``."""
         ...
 
     def delete_task_result(self, task_id: str) -> None:

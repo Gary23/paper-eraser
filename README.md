@@ -5,8 +5,8 @@
 ## 当前批次范围（Phase 1）
 
 * **核心引擎**：基于前期 8 张真实小学练习册照片的横向对比实测（TextIn vs 百度智能云 V2 vs 有道智云），选定 **合合信息 TextIn (`handwritten_erase`)** 作为核心擦除引擎。
-* **Android 客户端**：Gradle 构建的 Jetpack Compose 固定竖屏应用，支持 CameraX 拍照、静态取景对齐框、系统相册选图、按需裁剪旋转、Canvas/Skia 画笔微调与原生导出。
-* **后端能力**：FastAPI 网关、TextIn 与 Mock 擦除适配器、带 TTL 的进程内图像产物和任务结果存储，以及本地 `.env` 加载。
+* **Android 客户端**：Gradle 构建的 Jetpack Compose 固定竖屏应用，支持内测邀请码、管理员登录及本地会话恢复，提供 CameraX 拍照、静态取景对齐框、系统相册选图、按需裁剪旋转、Canvas/Skia 画笔微调与原生导出。
+* **后端能力**：FastAPI 网关、TextIn 与 Mock 擦除适配器、带 TTL 的进程内图像产物和任务结果存储、独立 SQLite 轻量管理员/邀请码认证与会话吊销，以及本地 `.env` 加载。
 * **暂缓范围**：双模式（“题干重构 + 原版配图”）留待下一批次考虑，当前仅在架构接口层保留扩展位。
 
 ## 知识库导航
@@ -19,7 +19,7 @@
 
 ## 项目架构与目录说明
 
-本阶段采用 **原生 Android 固定竖屏客户端（Kotlin + Jetpack Compose + CameraX + Android Canvas/Skia + MVVM/UDF） + 后端端口/适配器（Hexagonal）代理网关 + 平台无关 TypeScript 协议/编辑器参考层** 的整体架构，围绕合合信息 TextIn 实测痛点建立独立前置预处理与手动微调兜底契约，并通过 `EraseMode` 策略注册表为 Phase 2 双模式保留扩展接缝。详细决策见 [ADR-001](docs/adr/001-phase1-erase-architecture.md)、[ADR-002](docs/adr/002-android-portrait-client-architecture.md)、[ADR-003](docs/adr/003-manual-crop-and-rotation-contract.md)、[ADR-004](docs/adr/004-aliyun-container-deployment.md) 与 [ADR-005](docs/adr/005-android-portrait-implementation.md)。
+本阶段采用 **原生 Android 固定竖屏客户端（Kotlin + Jetpack Compose + CameraX + Android Canvas/Skia + MVVM/UDF） + 后端端口/适配器（Hexagonal）代理网关 + 平台无关 TypeScript 协议/编辑器参考层** 的整体架构，围绕合合信息 TextIn 实测痛点建立独立前置预处理与手动微调兜底契约，并通过 `EraseMode` 策略注册表为 Phase 2 双模式保留扩展接缝。详细决策见 [ADR-001](docs/adr/001-phase1-erase-architecture.md)、[ADR-002](docs/adr/002-android-portrait-client-architecture.md)、[ADR-003](docs/adr/003-manual-crop-and-rotation-contract.md)、[ADR-004](docs/adr/004-aliyun-container-deployment.md)、[ADR-005](docs/adr/005-android-portrait-implementation.md) 与 [ADR-006](docs/adr/006-invite-admin-auth-architecture.md)。
 
 ### 客户端形态定位
 
@@ -57,7 +57,8 @@ paper-eraser/
 │   │   ├── 002-android-portrait-client-architecture.md # 安卓固定竖屏原生客户端演进决策
 │   │   ├── 003-manual-crop-and-rotation-contract.md  # 手动裁剪选框与 90° 旋转确认契约
 │   │   ├── 004-aliyun-container-deployment.md        # 阿里云单机容器化部署与同机多服务共存决策
-│   │   └── 005-android-portrait-implementation.md    # Phase 1 原生 Android 固定竖屏客户端实施方案
+│   │   ├── 005-android-portrait-implementation.md    # Phase 1 原生 Android 固定竖屏客户端实施方案
+│   │   └── 006-invite-admin-auth-architecture.md     # 轻量级管理员与内测邀请码认证及无缝登录架构决策
 │   └── kb/                           # 技术调研、实测报告与接口规范知识库
 ├── android/                          # Phase 1 原生固定竖屏客户端（Gradle/Kotlin/Compose）
 │   ├── README.md                     # Android 架构分层与红线说明
@@ -98,7 +99,7 @@ cd android
 ./gradlew testDebugUnitTest assembleDebug
 ```
 
-在应用的网关设置中填写设备可访问的网关地址及访问令牌。调试 APK 输出到 `android/app/build/outputs/apk/debug/`。
+应用默认连接 `http://47.105.114.38/paper-eraser`。本地开发时可在登录页的「服务器设置」切换到设备可访问的网关，并按需在高级设置中填写运维令牌。调试 APK 输出到 `android/app/build/outputs/apk/debug/`。
 
 ### 本地运行网关
 
@@ -114,7 +115,9 @@ python3 -m venv .venv
 
 网关默认用 OpenCV 和 Pillow 处理 JPEG、PNG、WEBP、BMP、HEIC 图片，输入上限为 4000 万像素。默认按 EXIF 和文字行方向转正，检测到清晰纸张轮廓时切边并校正透视，再按长边和体积限制输出 JPEG。可通过表单字段 `auto_orient`、`auto_crop_dewarp`、`normalize_size` 和 `max_long_edge_px` 调整处理方式。关闭尺寸归一化后仍会转码并检查体积上限。
 
-本地默认使用 Mock。使用 TextIn 时，在本地 `.env` 选择 `ERASER_PROVIDER=textin` 并配置凭据。`PUBLIC_BASE_URL` 可配置为客户端可访问的网关地址。
+本地默认使用 Mock。使用 TextIn 时，在本地 `.env` 选择 `ERASER_PROVIDER=textin` 并配置 TextIn 凭据，同时设置运维访问令牌或会话签名密钥以访问业务接口。`PUBLIC_BASE_URL` 可配置为客户端可访问的网关地址。
+
+配置 `AUTH_JWT_SECRET` 后，可通过 `POST /api/v1/auth/login` 或 `POST /api/v1/auth/invite` 获取会话令牌。使用 `Authorization: Bearer` 调用网关及 `GET /api/v1/auth/me`，通过 `POST /api/v1/auth/logout` 吊销当前会话。本地 SQLite 默认位于 `tmp/paper_eraser_auth.db`，可用 `AUTH_DB_PATH` 指定路径。
 
 ### 容器部署
 

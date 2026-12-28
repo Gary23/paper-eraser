@@ -16,7 +16,10 @@ import com.papereraser.android.core.model.PortraitBottomBarTab
  * Unidirectional Data Flow (UDF) user & lifecycle intents for the fixed-portrait workspace.
  */
 sealed interface PortraitWorkspaceIntent {
-    data object InitializeGatewayHealth : PortraitWorkspaceIntent
+    class LoginWithPassword(val username: String, val password: String) : PortraitWorkspaceIntent
+    class LoginWithInviteCode(val inviteCode: String, val deviceLabel: String? = null) : PortraitWorkspaceIntent
+    data object Logout : PortraitWorkspaceIntent
+    data object ClearAuthError : PortraitWorkspaceIntent
     data class UpdateSafeAreaInsets(val insets: SafeAreaInsetsDp) : PortraitWorkspaceIntent
     data class UpdateCaptureGuide(val frame: PaperEdgeGuideFrame) : PortraitWorkspaceIntent
     data class ToggleFlashMode(val flashMode: FlashMode) : PortraitWorkspaceIntent
