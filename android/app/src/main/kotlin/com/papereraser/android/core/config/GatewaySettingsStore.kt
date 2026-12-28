@@ -15,7 +15,16 @@ class GatewaySettings(
     fun withoutOperatorCredential(): GatewaySettings = GatewaySettings(gatewayBaseUrl)
 
     companion object {
-        const val DEFAULT_GATEWAY_BASE_URL = "http://47.105.114.38/paper-eraser"
+        const val DEFAULT_GATEWAY_BASE_URL = "https://falimora.cn/paper-eraser"
+        private val LEGACY_PRE_ICP_URLS = setOf(
+            "http://47.105.114.38/paper-eraser",
+            "http://47.105.114.38:80/paper-eraser",
+        )
+
+        internal fun migrateLegacyBaseUrl(storedUrl: String?): String? {
+            val normalized = storedUrl?.trim()?.trimEnd('/')?.lowercase() ?: return null
+            return if (normalized in LEGACY_PRE_ICP_URLS) DEFAULT_GATEWAY_BASE_URL else storedUrl
+        }
     }
 }
 
@@ -30,11 +39,17 @@ class SharedPreferencesGatewaySettingsStore(context: Context) : GatewaySettingsS
         Context.MODE_PRIVATE,
     )
 
-    override fun load(): GatewaySettings = GatewaySettings(
-        gatewayBaseUrl = preferences.getString("gateway_base_url", null)
-            ?: GatewaySettings.DEFAULT_GATEWAY_BASE_URL,
-        headerValue = preferences.getString("gateway_header_value", null),
-    )
+    override fun load(): GatewaySettings {
+        val rawUrl = preferences.getString("gateway_base_url", null)
+        val migratedUrl = GatewaySettings.migrateLegacyBaseUrl(rawUrl)
+        if (migratedUrl != null && migratedUrl != rawUrl) {
+            preferences.edit().putString("gateway_base_url", migratedUrl).apply()
+        }
+        return GatewaySettings(
+            gatewayBaseUrl = migratedUrl ?: GatewaySettings.DEFAULT_GATEWAY_BASE_URL,
+            headerValue = preferences.getString("gateway_header_value", null),
+        )
+    }
 
     override fun save(settings: GatewaySettings) {
         preferences.edit()

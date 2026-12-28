@@ -648,7 +648,7 @@ class PortraitWorkspaceViewModelTest {
 
     @Test fun savingSettingsRebuildsGatewayAndRefreshesConstraints() = runTest {
         val f = Fixture(this)
-        val settings = GatewaySettings("HTTP://47.105.114.38:80/paper-eraser/")
+        val settings = GatewaySettings("HTTPS://FALIMORA.CN:443/paper-eraser/")
         val existing = f.persisted
         f.vm.saveSettings(settings)
         advanceUntilIdle()

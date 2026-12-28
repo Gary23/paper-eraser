@@ -33,7 +33,7 @@ JVM 测试使用本地 HTTP 模拟服务，覆盖网关 JSON 契约、鉴权、�
 | `feature/settings` | 网关配置与匿名健康检查。 |
 | `feature/workspace` | 竖屏工作区状态、任务恢复与导出调度。 |
 
-`SharedPreferencesGatewaySettingsStore` 和 `SharedPreferencesAuthSessionStore` 将网关配置和登录会话保存在应用私有存储。默认网关为 `http://47.105.114.38/paper-eraser`。本地模拟器可通过「服务器设置」切换到 `http://10.0.2.2:8000`。健康检查保持匿名，受保护请求发往配置的网关同源 API 路径时优先使用 Bearer 会话。切换网关、退出登录或收到受保护请求的 401 响应时，应用会清除本地会话。
+`SharedPreferencesGatewaySettingsStore` 和 `SharedPreferencesAuthSessionStore` 将网关配置和登录会话保存在应用私有存储。默认网关为 `https://falimora.cn/paper-eraser`（会自动将历史预留测试地址 `http://47.105.114.38/paper-eraser` 迁移至 HTTPS 域名）。本地模拟器可通过「服务器设置」切换到 `http://10.0.2.2:8000`。健康检查保持匿名，受保护请求发往配置的网关同源 API 路径时优先使用 Bearer 会话。切换网关、退出登录或收到受保护请求的 401 响应时，应用会清除本地会话。
 
 未手动调整的试卷先在端侧按 EXIF 转正、压缩，再交给网关自动转正和切边。手动调整过的试卷按顺时针旋转、裁剪、压缩的顺序处理，并关闭网关自动转正和切边。Android 8.0 至 9 保存到相册需要系统存储权限。Android 10 及以上使用 MediaStore 保存到 `Pictures/PaperEraser`。
 

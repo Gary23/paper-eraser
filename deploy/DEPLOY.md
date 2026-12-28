@@ -1,6 +1,6 @@
 # 阿里云单机部署
 
-Paper Eraser 使用独立的 Compose 栈，复用 `app_default` 网络和 `app-caddy-1` 的 HTTP 入口。生产模板的客户端地址为 `http://47.105.114.38/paper-eraser`，也可通过 SSH 隧道联调。容器在宿主机仅绑定 `127.0.0.1:8000`。Compose 文件及运行时环境文件分别位于 `/opt/paper-eraser/deploy/docker-compose.yml` 和 `/opt/paper-eraser/deploy/.env`，构建上下文是仓库根目录。
+Paper Eraser 使用独立的 Compose 栈，复用 `app_default` 网络和 `app-caddy-1` 的 HTTPS 入口。生产模板的客户端地址为 `https://falimora.cn/paper-eraser`，也可通过 SSH 隧道联调。容器在宿主机仅绑定 `127.0.0.1:8000`。Compose 文件及运行时环境文件分别位于 `/opt/paper-eraser/deploy/docker-compose.yml` 和 `/opt/paper-eraser/deploy/.env`，构建上下文是仓库根目录。
 
 ## 部署
 
@@ -16,7 +16,7 @@ Paper Eraser 使用独立的 Compose 栈，复用 `app_default` 网络和 `app-c
 
 ```bash
 ./scripts/deploy_aliyun.sh --host root@47.105.114.38 --init-env-from-local \
-  --public-base-url http://47.105.114.38/paper-eraser
+  --public-base-url https://falimora.cn/paper-eraser
 ```
 
 升级已有部署时，同一命令可补齐缺失的 `AUTH_JWT_SECRET`，并按 `--public-base-url` 更新公网地址。已有 TextIn 凭据和网关令牌会继续使用，重复执行相同命令会沿用已配置的签名密钥。也可以在服务器使用 `umask 077` 手工配置 `/opt/paper-eraser/deploy/.env` 并设置权限为 `600`。生产 TextIn 要求 `GATEWAY_ACCESS_TOKEN` 至少 16 个字符，`AUTH_JWT_SECRET` 至少 32 个字符。已有长度不足的值需要在服务器上修正。

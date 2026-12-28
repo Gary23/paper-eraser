@@ -29,9 +29,21 @@ import org.junit.Test
 
 class GatewayEndpointConfigAndJsonCodecTest {
     @Test
-    fun defaultsToHostedGatewayWithDeploymentSubpath() {
-        assertEquals("http://47.105.114.38/paper-eraser", GatewaySettings().gatewayBaseUrl)
-        assertEquals("http://47.105.114.38/paper-eraser/api/v1", GatewaySettings().endpoint.normalizedApiBaseUrl)
+    fun defaultsToHostedHttpsGatewayWithDeploymentSubpathAndMigratesLegacyIpUrl() {
+        assertEquals("https://falimora.cn/paper-eraser", GatewaySettings().gatewayBaseUrl)
+        assertEquals("https://falimora.cn/paper-eraser/api/v1", GatewaySettings().endpoint.normalizedApiBaseUrl)
+        assertEquals(
+            "https://falimora.cn/paper-eraser",
+            GatewaySettings.migrateLegacyBaseUrl("http://47.105.114.38/paper-eraser/"),
+        )
+        assertEquals(
+            "https://falimora.cn/paper-eraser",
+            GatewaySettings.migrateLegacyBaseUrl("HTTP://47.105.114.38:80/paper-eraser"),
+        )
+        assertEquals(
+            "http://10.0.2.2:8000",
+            GatewaySettings.migrateLegacyBaseUrl("http://10.0.2.2:8000"),
+        )
     }
 
     @Test

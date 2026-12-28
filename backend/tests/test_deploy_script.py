@@ -222,7 +222,7 @@ class TestDeployScript(unittest.TestCase):
             self.assertRegex(env[key], r"^[0-9a-f]{64}$")
             self.assertNotIn(env[key], result.stdout + result.stderr)
         self.assertNotEqual(env["GATEWAY_ACCESS_TOKEN"], env["AUTH_JWT_SECRET"])
-        self.assertEqual(env["PUBLIC_BASE_URL"], "http://47.105.114.38/paper-eraser")
+        self.assertEqual(env["PUBLIC_BASE_URL"], "https://falimora.cn/paper-eraser")
         self.assertEqual(self.remote_env.stat().st_mode & 0o777, 0o600)
 
     def test_preflight_rejects_missing_or_invalid_auth_or_public_base(self) -> None:
