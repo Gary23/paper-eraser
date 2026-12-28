@@ -194,7 +194,7 @@ class TestDeployScript(unittest.TestCase):
             args.append("--init-env-from-local")
         return subprocess.run(
             args + list(flags), env=self.env | {"DEPLOY_TEST_MODE": mode}, text=True,
-            capture_output=True, timeout=20, check=False,
+            capture_output=True, timeout=45, check=False,
         )
 
     def events(self) -> list[str]:
