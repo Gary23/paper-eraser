@@ -28,27 +28,16 @@
 
 ## 2. 架构决策
 
-### 决策 1：默认一键直达擦除 + 可选裁剪/旋转微调流（对齐 ADR-003）
+### 决策 1：拍后先确认旋转与裁剪再擦除（对齐 ADR-003）
 
-在固定竖屏 `PortraitWorkspaceUiState` 与 Jetpack Compose 工作区中实现「默认直达、按需微调」的双路径交互：
+在固定竖屏 `PortraitWorkspaceUiState` 与 Jetpack Compose 工作区中实现「先弹出旋转与裁剪页、确认后再发起擦除」的主交互（同时保留 `SubmitCapturedImage` 契约供快速直传与重跑测试）：
 
 ```text
 Capture (CameraX) / Photo Picker
-  │
-  ├── [默认主路径：Direct Erase]
-  │     直接进入 PRE_COMPRESSING → UPLOADING → ERASING
-  │     • Stage 0 PreUploadImagePreparer 执行 EXIF 转正 + HEIC→JPEG 转码 + 长边/体积压缩
-  │     • 携带 PreprocessOptionsDto(autoOrient = true, autoCropDewarp = true)
-  │     • 由后端 Stage 1 OpenCVPreprocessor 执行版面方向校正与自动切边拉平
-  │
-  └── [可选微调路径：Adjust Crop / Rotate]
-        用户点击「调整裁剪/旋转（Adjust Crop / Rotate）」入口（拍前/选图后按需触发，或从编辑/错误态对当前原图重新编辑）
-        进入 CROP_ROTATE_REVIEW：
-        • 90° 顺时针旋转（0° → 90° → 180° → 270°）
-        • 在旋转后坐标系下拖动调整 NormalizedCropRect（[0f, 1f]）
-        • 重置（恢复 rotation=0° 与全幅 0..1 选框）
-        确认后由 Stage 0 PreUploadImagePreparer 在端侧本地完成 EXIF + 手动旋转 + 归一化裁剪 + 长边压缩，
-        上传时显式携带 PreprocessOptionsDto(autoOrient = false, autoCropDewarp = false)
+  ──▶ CROP_ROTATE_REVIEW（默认 0° 全幅选框，确认即用；按需可点 90° 旋转或拖动四角裁剪）
+        • 未调整（0° 且全幅）：Stage 0 执行 EXIF 转正 + 预压缩，携带 PreprocessOptionsDto(autoOrient = true, autoCropDewarp = true)
+        • 已旋转或裁剪：Stage 0 本地完成旋转 + 归一化裁剪 + 预压缩，显式携带 PreprocessOptionsDto(autoOrient = false, autoCropDewarp = false)
+  ──▶ PRE_COMPRESSING → UPLOADING → ERASING → FALLBACK_EDITING
 ```
 
 * **`PreUploadImagePreparer` 选项推导规则**：

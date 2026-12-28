@@ -43,8 +43,8 @@ fun CropScreen(review: PendingCropReviewState, send: (PortraitWorkspaceIntent) -
     }
     Column(Modifier.fillMaxSize().padding(horizontal = 12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
         Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
-            TextButton({ send(ReturnToCapture) }) { Text("返回") }
-            Text("裁剪与旋转", style = MaterialTheme.typography.titleMedium)
+            TextButton({ send(ReturnToCapture) }) { Text("重拍") }
+            Text("旋转与裁剪", style = MaterialTheme.typography.titleMedium)
             TextButton({ send(ResetCropAndRotation) }) { Text("重置") }
         }
         Box(Modifier.weight(1f).fillMaxWidth().padding(12.dp), contentAlignment = Alignment.Center) {
@@ -58,7 +58,7 @@ fun CropScreen(review: PendingCropReviewState, send: (PortraitWorkspaceIntent) -
         Text("拖动四角调整范围，拖动框内移动选区", style = MaterialTheme.typography.bodySmall)
         Row(Modifier.fillMaxWidth().padding(vertical = 16.dp), Arrangement.SpaceEvenly) {
             OutlinedButton({ send(RotateCropClockwise90) }, enabled = image != null) { Text("旋转 90°") }
-            Button({ send(ConfirmCropAndErase) }, enabled = image != null) { Text("擦除选区手写") }
+            Button({ send(ConfirmCropAndErase) }, enabled = image != null) { Text("确认擦除") }
         }
     }
 }

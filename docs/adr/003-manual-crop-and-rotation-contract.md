@@ -23,18 +23,17 @@
 
 ## 2. 架构决策
 
-### 决策 1：在固定竖屏 Android 与工作区状态机中提供可选的 `CROP_ROTATE_REVIEW` 调整能力
+### 决策 1：在固定竖屏 Android 与工作区状态机中提供 `CROP_ROTATE_REVIEW` 旋转与裁剪确认页
 
-在 `capture / gallery pick` 与 `pre-compression / upload` 之间支持**可选的 `crop_rotate_review`（`CROP_ROTATE_REVIEW`）** 阶段——**App 默认主流程允许直接一键擦除（不强制拦截确认），旋转与裁剪选框作为按需触发的可选项**：
+在 `capture / gallery pick` 与 `pre-compression / upload` 之间进入 `crop_rotate_review`（`CROP_ROTATE_REVIEW`）确认阶段（默认保留 0° 与全幅 `0..1` 选框，用户可直接一键点击「确认擦除」，也可按需旋转或微调选区）：
 
 ```text
 Capture / Gallery Pick
-  ├──(默认直达)────────────────────────────────────────┐
-  └──(可选微调)─▶ [crop_rotate_review / CROP_ROTATE_REVIEW] │
-                    - 90° 顺时针旋转按钮（0°→90°→180°→270°） │
-                    - 可调节归一化裁剪选框 NormalizedCropRect   │
-                    - 重置按钮（恢复 rotation=0° 与全幅选框）  │
-  ◀────────────────────────────────────────────────────┘
+  ──▶ [crop_rotate_review / CROP_ROTATE_REVIEW]
+        - 90° 顺时针旋转按钮（0°→90°→180°→270°）
+        - 可调节归一化裁剪选框 NormalizedCropRect（默认全幅）
+        - 重置按钮（恢复 rotation=0° 与全幅选框）
+        - 确认擦除按钮
   ──▶ Pre-compression / Upload（Stage 0 / Stage 1）
   ──▶ Erase & Manual Brush Fallback（Stage 2 / Stage 3）
 ```

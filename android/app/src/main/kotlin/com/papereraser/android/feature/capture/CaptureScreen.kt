@@ -22,7 +22,6 @@ import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -54,7 +53,6 @@ fun CaptureScreen(state: PortraitWorkspaceUiState, send: (PortraitWorkspaceInten
     var granted by remember {
         mutableStateOf(ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
     }
-    var adjust by rememberSaveable { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var unavailable by remember { mutableStateOf(false) }
     var failed by remember { mutableStateOf(false) }
@@ -62,7 +60,7 @@ fun CaptureScreen(state: PortraitWorkspaceUiState, send: (PortraitWorkspaceInten
     var camera by remember { mutableStateOf<LifecycleCameraController?>(null) }
     val permission = rememberLauncherForActivityResult(RequestPermission()) { granted = it }
     fun accept(ref: RawCapturedImageRef) {
-        send(if (adjust) BeginCropReview(ref) else SubmitCapturedImage(ref))
+        send(BeginCropReview(ref))
     }
     val picker = rememberLauncherForActivityResult(PickVisualMedia()) { uri ->
         if (uri != null) {
@@ -154,40 +152,46 @@ fun CaptureScreen(state: PortraitWorkspaceUiState, send: (PortraitWorkspaceInten
             }
         }
         Text(state.gatewayStatus, Modifier.padding(top = 10.dp), style = MaterialTheme.typography.labelMedium)
-        Row(Modifier.fillMaxWidth().padding(vertical = 12.dp), Arrangement.SpaceEvenly, Alignment.CenterVertically) {
-            TextButton(enabled = !busy, onClick = { picker.launch(PickVisualMediaRequest(PickVisualMedia.ImageOnly)) }) {
+        Box(Modifier.fillMaxWidth().padding(vertical = 12.dp)) {
+            TextButton(
+                enabled = !busy,
+                modifier = Modifier.align(Alignment.CenterStart),
+                onClick = { picker.launch(PickVisualMediaRequest(PickVisualMedia.ImageOnly)) },
+            ) {
                 Icon(Icons.Default.PhotoLibrary, null)
                 Text(" 相册")
             }
-            FilledIconButton(enabled = !busy && camera != null, modifier = Modifier.size(72.dp), onClick = {
-                val controller = camera ?: return@FilledIconButton
-                busy = true
-                failed = false
-                var temporaryFile: File? = null
-                runCatching {
-                    val file = captureCache.create().also { temporaryFile = it }
-                    controller.takePicture(ImageCapture.OutputFileOptions.Builder(file).build(), executor,
-                        object : ImageCapture.OnImageSavedCallback {
-                            override fun onImageSaved(output: ImageCapture.OutputFileResults) {
-                                busy = false
-                                if (camera === controller) accept(RawCapturedImageRef(Uri.fromFile(file).toString(), ImageFormat.JPEG, file.name))
-                                else file.delete()
-                            }
-                            override fun onError(exception: ImageCaptureException) {
-                                file.delete()
-                                busy = false
-                                failed = true
-                            }
-                        })
-                }.onFailure {
-                    temporaryFile?.delete()
-                    busy = false
-                    failed = true
-                }
-            }) { Icon(Icons.Default.CameraAlt, "拍照", Modifier.size(32.dp)) }
-            FilterChip(adjust, { adjust = !adjust }, enabled = !busy, label = { Text("裁剪/旋转") },
-                leadingIcon = if (adjust) ({ Icon(Icons.Default.Check, null) }) else null)
+            FilledIconButton(
+                enabled = !busy && camera != null,
+                modifier = Modifier.size(72.dp).align(Alignment.Center),
+                onClick = {
+                    val controller = camera ?: return@FilledIconButton
+                    busy = true
+                    failed = false
+                    var temporaryFile: File? = null
+                    runCatching {
+                        val file = captureCache.create().also { temporaryFile = it }
+                        controller.takePicture(ImageCapture.OutputFileOptions.Builder(file).build(), executor,
+                            object : ImageCapture.OnImageSavedCallback {
+                                override fun onImageSaved(output: ImageCapture.OutputFileResults) {
+                                    busy = false
+                                    if (camera === controller) accept(RawCapturedImageRef(Uri.fromFile(file).toString(), ImageFormat.JPEG, file.name))
+                                    else file.delete()
+                                }
+                                override fun onError(exception: ImageCaptureException) {
+                                    file.delete()
+                                    busy = false
+                                    failed = true
+                                }
+                            })
+                    }.onFailure {
+                        temporaryFile?.delete()
+                        busy = false
+                        failed = true
+                    }
+                },
+            ) { Icon(Icons.Default.CameraAlt, "拍照", Modifier.size(32.dp)) }
         }
-        Text(if (adjust) "拍照或选图后先调整" else "拍照或选图后直接擦除", Modifier.padding(bottom = 12.dp))
+        Text("拍照或选图后先确认方向与范围", Modifier.padding(bottom = 12.dp))
     }
 }
