@@ -6,6 +6,7 @@ import com.papereraser.android.core.imaging.FlashMode
 import com.papereraser.android.core.imaging.PaperEdgeGuideFrame
 import com.papereraser.android.core.imaging.RawCapturedImageRef
 import com.papereraser.android.core.model.ApiErrorDto
+import com.papereraser.android.core.model.BrushStroke
 import com.papereraser.android.core.model.BrushConfig
 import com.papereraser.android.core.model.ClientUploadConstraintsDto
 import com.papereraser.android.core.model.ComparisonMode
@@ -76,6 +77,9 @@ data class PortraitWorkspaceUiState(
     val uploadConstraints: ClientUploadConstraintsDto = ClientUploadConstraintsDto(),
     val flashMode: FlashMode = FlashMode.AUTO,
     val captureGuide: PaperEdgeGuideFrame = PaperEdgeGuideFrame(),
+    val lastCapturedImageRef: RawCapturedImageRef? = null,
+    val gatewayStatus: String = "正在检查网关…",
+    val activeStroke: BrushStroke? = null,
     val lastResponse: EraseResponseDto? = null,
     val canvasDocument: FallbackCanvasDocument? = null,
     val brushConfig: BrushConfig = BrushConfig(),

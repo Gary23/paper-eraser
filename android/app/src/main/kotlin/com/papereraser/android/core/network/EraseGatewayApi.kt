@@ -77,13 +77,7 @@ sealed interface GatewayResult<out T> {
 /**
  * Sole network gateway port for the Android client.
  *
- * SECURITY BOUNDARY (AGENTS.md & docs/kb/03-textin-api-and-security.md):
- *  - Implementations MUST target ONLY the Paper Eraser backend gateway (`/api/v1/*`).
- *  - Implementations MUST NEVER hold TextIn credentials (`x-ti-app-id`, `x-ti-secret-code`)
- *    or call `https://api.textin.com/...` directly.
- *
- * TODO(phase1-impl): Implement via OkHttp / Retrofit + kotlinx.serialization using
- * `GatewayEndpointConfig` with 30s~60s read timeout and safe retry on transient errors.
+ * JSON and uploads go through the Paper Eraser backend gateway.
  */
 interface EraseGatewayApi {
     /** `GET /api/v1/health` — fetch readiness, active modes, URL prefix & upload constraints. */
@@ -91,6 +85,11 @@ interface EraseGatewayApi {
 
     /** `POST /api/v1/erase` — multipart upload of pre-compressed paper photo. */
     suspend fun submitErase(request: SubmitEraseRequest): GatewayResult<EraseResponseDto>
+
+    suspend fun submitErase(request: SubmitEraseRequest, onUploaded: () -> Unit): GatewayResult<EraseResponseDto> {
+        onUploaded()
+        return submitErase(request)
+    }
 
     /** `GET /api/v1/tasks/{task_id}` — recover task result after app backgrounding/reconnect. */
     suspend fun getTaskResult(taskId: String): GatewayResult<EraseResponseDto>

@@ -32,9 +32,6 @@ data class SkiaCanvasSurfaceDescriptor(
  *                            and copy 1:1 aligned pixels from Layer 0 (`restore_source`).
  *  4. Fixed-portrait comparison: supports `HOLD_TO_COMPARE` or `TOGGLE` full-frame swap
  *     to Layer 0 instead of cramped side-by-side split view.
- *
- * TODO(phase1-impl): Implement using Android `Canvas` / Skia `BitmapShader` +
- * hardware-accelerated Compose `Canvas` layer and offscreen full-resolution export.
  */
 interface FallbackLayerComposer {
     suspend fun bindSurface(

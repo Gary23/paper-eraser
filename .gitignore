@@ -27,6 +27,7 @@ frontend/*.tsbuildinfo
 
 # Android build artifacts & local signing/SDK config
 android/.gradle/
+android/.kotlin/
 android/build/
 android/app/build/
 android/local.properties

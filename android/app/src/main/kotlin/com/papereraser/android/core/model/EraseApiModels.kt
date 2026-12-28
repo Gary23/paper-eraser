@@ -4,9 +4,7 @@ package com.papereraser.android.core.model
  * Backend HTTP Gateway DTO contracts aligned 1:1 with:
  *  - `backend/src/paper_eraser/api/schemas.py`
  *  - `frontend/src/contracts/erase-api.ts`
- *
- * TODO(phase1-impl): Attach kotlinx.serialization `@Serializable` / `@SerialName`
- * annotations matching snake_case wire field names when Gradle dependencies are wired.
+
  */
 
 enum class EraseMode(val wireValue: String) {

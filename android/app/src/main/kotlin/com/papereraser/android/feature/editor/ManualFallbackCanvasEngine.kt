@@ -18,9 +18,6 @@ import com.papereraser.android.core.model.ViewportTransform
  *  - Arbitrates single-finger brush strokes vs two-finger pinch-zoom / pan gestures so
  *    zooming into tiny pencil digits never leaves accidental stray dots;
  *  - Maintains ordered undo / redo stroke history for `manual_erase` & `restore_original`.
- *
- * TODO(phase1-impl): Provide concrete implementation wired to Jetpack Compose
- * `pointerInput` multi-touch detector and `FallbackLayerComposer`.
  */
 interface ManualFallbackCanvasEngine {
     fun loadDocument(document: FallbackCanvasDocument, viewportWidthPx: Float, viewportHeightPx: Float)
@@ -49,6 +46,7 @@ interface ManualFallbackCanvasEngine {
     fun appendScreenPoint(point: ScreenPoint, pressure: Float? = null)
     fun endStroke(): BrushStroke?
     fun cancelActiveStroke()
+    fun getActiveStroke(): BrushStroke?
 
     fun undo(): StrokeHistoryState
     fun redo(): StrokeHistoryState

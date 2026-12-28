@@ -4,14 +4,15 @@
 
 ## 1. 当前阶段与范围红线（必读）
 
-* **当前阶段：Phase 1 实施批次（后端 FastAPI 网关与 TextIn 代理优先，Android 固定竖屏原生客户端形态）**
+* **当前阶段：Phase 1 实施批次（后端 FastAPI 网关、容器部署与原生 Android 固定竖屏客户端闭环）**
 * **本批次明确允许**：
   * 实现 `backend/` 下的 FastAPI HTTP 网关、`TextInEraserProvider` 的 `httpx` 传输层、带 TTL 的临时产物/任务存储（Artifact/Task storage）、`OpenCVPreprocessor`（方向校正、纸张轮廓裁剪与透视拉平、格式/尺寸归一化、HEIC 转码）、离线视觉预处理对比测试夹具（offline visual preprocessing comparison harness）、`.venv` 依赖安装（`fastapi`、`uvicorn`、`httpx`、`python-multipart`、`opencv-python-headless`、`Pillow`、`numpy`、`pillow-heif`、`ruff`、`mypy`、`pytest`），以及后端离线集成测试。
   * 实现 Phase 1 容器化与阿里云服务器部署产物及配套配置，包括 `Dockerfile`、`.dockerignore`、`deploy/` 编排与反向代理配置模板、`scripts/deploy_aliyun.sh` 部署脚本、生产反向代理子路径 `API_ROOT_PATH` 配置（及 `PREPROCESS_CONCURRENCY` 等运行时资源限制配置），以及相关架构决策与运维部署文档。
+  * 实现 `android/` 下的 Phase 1 固定竖屏原生 Android 客户端与构建工程：包括 Gradle 工程与包装器（`android/gradlew`、`gradle/wrapper/`、Kotlin DSL `build.gradle.kts`、`compileSdk 35`）、固定竖屏 Jetpack Compose UI、CameraX 实机取景与系统 Photo Picker 选图、可选裁剪选框与 90° 旋转调整流（`CROP_ROTATE_REVIEW`）、Stage 0 端侧预处理 `PreUploadImagePreparer`、OkHttp `EraseGatewayApi`（携带 `X-Paper-Eraser-Token` / `Authorization: Bearer` 鉴权头）、`ManualFallbackCanvasEngine` 与三层 Android Canvas/Skia 合成器（双指缩放平移 vs 单指画笔仲裁、撤销/重做、长按对比）、`MediaStore` / `FileProvider` / `PrintManager` 导出，以及离线 Android JVM 单元测试。
 * **严格禁止越界**：
   * **不要**在本批次实现“双模式”（Phase 2：`reconstruct` / OCR 题干重构 + VLM 排版重渲染）；双模式属于下一批次需求，仅保留清晰的接口扩展位即可。
   * **不要**在本批次实现持久化用户/支付数据库 CRUD（如完整用户系统、支付、订单与数据库业务表）。
-  * **不要**在本批次实现完整的 Android Jetpack Compose UI、CameraX 实机取景页面或 Gradle 构建产物/wrapper 二进制。
+  * **严禁**向 Git 仓库提交 `local.properties`、`*.apk`、`*.aab`、`*.keystore`、`*.jks`，或将 `TEXTIN_*` 及任何真实/硬编码的 `GATEWAY_ACCESS_TOKEN` 写入源码、资源文件（如 `strings.xml`）或 `BuildConfig`。
 * **动手前先读知识库**：修改或新增任何模块前，必须先阅读 `README.md`、`docs/adr/` 与 `docs/kb/` 下的 4 份文档，确保设计与实测结论对齐。
 
 ## 2. 已确认的技术选型与痛点对策

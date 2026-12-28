@@ -5,6 +5,7 @@ import com.papereraser.android.core.imaging.ExportOutcome
 import com.papereraser.android.core.imaging.FlashMode
 import com.papereraser.android.core.imaging.PaperEdgeGuideFrame
 import com.papereraser.android.core.imaging.RawCapturedImageRef
+import com.papereraser.android.core.model.ScreenPoint
 import com.papereraser.android.core.model.BrushToolKind
 import com.papereraser.android.core.model.ComparisonMode
 import com.papereraser.android.core.model.ExportTarget
@@ -39,6 +40,12 @@ sealed interface PortraitWorkspaceIntent {
     data class UpdateBrushSizePx(val sizePx: Float) : PortraitWorkspaceIntent
     data class SetComparisonMode(val mode: ComparisonMode) : PortraitWorkspaceIntent
     data class SetComparingOriginal(val active: Boolean) : PortraitWorkspaceIntent
+    data class FitCanvas(val width: Float, val height: Float) : PortraitWorkspaceIntent
+    data class BeginStroke(val point: ScreenPoint) : PortraitWorkspaceIntent
+    data class AppendStroke(val point: ScreenPoint) : PortraitWorkspaceIntent
+    data class TransformCanvas(val zoom: Float, val dx: Float, val dy: Float, val anchor: ScreenPoint) : PortraitWorkspaceIntent
+    data object EndStroke : PortraitWorkspaceIntent
+    data object CancelGesture : PortraitWorkspaceIntent
     data object UndoStroke : PortraitWorkspaceIntent
     data object RedoStroke : PortraitWorkspaceIntent
     data object ResetAllManualStrokes : PortraitWorkspaceIntent
@@ -56,11 +63,6 @@ sealed interface PortraitWorkspaceEffect {
 
 /**
  * MVVM / UDF state-holder contract for Phase 1 Android client.
- *
- * TODO(phase1-impl): Implement as an AndroidX `ViewModel` exposing
- * `StateFlow<PortraitWorkspaceUiState>` and `SharedFlow<PortraitWorkspaceEffect>`,
- * coordinating `PreUploadImagePreparer`, `EraseGatewayApi`,
- * `ManualFallbackCanvasEngine`, `FallbackLayerComposer`, and `PaperExportPort`.
  */
 interface PortraitWorkspaceStateHolder {
     val currentState: PortraitWorkspaceUiState

@@ -98,6 +98,8 @@ data class BrushStroke(
     val config: BrushConfig,
     val points: List<StrokePoint>,
     val createdAtMs: Long,
+    /** Indices of additional segments within one undoable brush gesture. */
+    val segmentStarts: List<Int> = emptyList(),
 )
 
 enum class CanvasLayerId {

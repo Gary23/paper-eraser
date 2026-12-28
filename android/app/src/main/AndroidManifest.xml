@@ -1,22 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!--
-  Paper Eraser Android — Phase 1 Architecture Skeleton Manifest Placeholder.
-
-  Architectural Constraints (see docs/adr/002-android-portrait-client-architecture.md):
-    1. Fixed Portrait UI: main Activity locks `android:screenOrientation="portrait"`.
-    2. CameraX capture requires CAMERA permission (declared with feature required=false
-       so gallery-import fallback remains possible on devices without a rear camera).
-    3. Security: NEVER store TEXTIN_APP_ID or TEXTIN_SECRET_CODE in manifest meta-data.
-       All handwriting erasure requests MUST flow through the backend proxy gateway.
-
-  TODO(phase1-impl): Bind concrete Application class, Compose MainActivity,
-  FileProvider authority for system share, and networkSecurityConfig (HTTPS-only in prod).
--->
-<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="com.papereraser.android">
-
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission
+        android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="28" />
 
     <uses-feature
         android:name="android.hardware.camera.any"
@@ -24,14 +12,9 @@
 
     <application
         android:allowBackup="false"
-        android:label="Paper Eraser">
-
-        <!--
-          Fixed Portrait single-Activity host for Jetpack Compose navigation.
-          NOTE: Locking Activity orientation does NOT eliminate paper orientation
-          correction; client EXIF normalization + backend Stage 1 orientation/crop
-          remain mandatory for landscape exam pages photographed upright.
-        -->
+        android:label="@string/app_name"
+        android:networkSecurityConfig="@xml/network_security_config"
+        android:theme="@style/Theme.PaperEraser">
         <activity
             android:name=".MainActivity"
             android:exported="true"
@@ -42,5 +25,14 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.files"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
     </application>
 </manifest>

@@ -24,9 +24,8 @@ data class PreUploadEditAdjustment(
 /**
  * Diagnostics recorded after client-side pre-upload preparation.
  *
- * `recommendedPreprocessOptions` disables redundant server-side auto-orientation
- * and contour auto-cropping once the client has already applied EXIF + manual
- * rotation and crop selection on-device (see ADR-003).
+ * `recommendedPreprocessOptions` keeps backend auto-orientation and auto-cropping
+ * enabled for an unadjusted capture and disables them after a manual adjustment.
  */
 data class PreUploadPreparationReport(
     val payload: PreparedUploadPayload,
@@ -34,10 +33,7 @@ data class PreUploadPreparationReport(
     val transcodedFromHeic: Boolean,
     val downscaledFromLongEdgePx: Int?,
     val durationMs: Long,
-    val recommendedPreprocessOptions: PreprocessOptionsDto = PreprocessOptionsDto(
-        autoOrient = false,
-        autoCropDewarp = false,
-    ),
+    val recommendedPreprocessOptions: PreprocessOptionsDto = PreprocessOptionsDto(),
 )
 
 /**
@@ -52,9 +48,7 @@ data class PreUploadPreparationReport(
  *
  * NOTE: Client preparation complements — and does NOT replace — backend Stage 1
  * `ImagePreprocessor` (content-based 90°/180°/270° rotation + perspective crop/dewarp).
- *
- * TODO(phase1-impl): Implement with Android `ExifInterface`, `ImageDecoder` / `BitmapFactory`,
- * and downsampled JPEG compression on `Dispatchers.Default`.
+
  */
 interface PreUploadImagePreparer {
     suspend fun prepareForUpload(

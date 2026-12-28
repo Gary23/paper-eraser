@@ -1,36 +1,42 @@
-# Paper Eraser Android Client (Phase 1 Architecture Skeleton)
+# Paper Eraser Android
 
-原生 Android 客户端架构骨架（**Kotlin + Jetpack Compose + CameraX + Android Canvas/Skia + MVVM/UDF**），固定竖屏运行（Fixed Portrait）。
+原生固定竖屏客户端使用 Kotlin、Jetpack Compose、CameraX 和 Android Canvas/Skia。工程支持 Android 8.0（API 26）及以上，使用 JDK 17、Gradle 8.11.1 和 Android SDK 35 构建。
 
-> **Phase 1 边界声明**：本目录当前仅包含分层包结构、固定竖屏约束、与后端 1:1 对齐的不可变数据契约、端口接口及单向数据流（UDF）状态机定义，**不含** Gradle wrapper 二进制、完整 Compose 页面 UI、CameraX 实机相机实现或本地业务数据库。
+## 使用流程
 
-## 分层包结构（`com.papereraser.android`）
+1. 从右上角设置网关地址和访问令牌。测试连接只检查网关健康状态，不验证令牌。
+2. 允许相机权限后对齐取景框拍照，或从相册选图。默认直接擦除。需要调整时先选中「裁剪/旋转」，再拍照或选图，拖动四角调整范围，拖动框内移动选区。
+3. 在编辑页单指补擦或还原，双指缩放和平移。对比页支持按住查看原图和点击切换。重新裁剪会离开当前编辑并清空手动笔迹。
+4. 从「导出」保存到相册、分享或打印。上传或擦除期间切到后台，回到前台会按任务 ID 查询结果。任务和编辑状态仅保存在当前应用进程中。
 
-```text
-core/
-├── config/
-│   ├── PortraitOrientationPolicy.kt   # 固定竖屏锁定策略与安全区契约
-│   └── GatewayEndpointConfig.kt       # 后端代理网关配置（严禁直连 TextIn 或内嵌密钥）
-├── model/
-│   ├── EraseApiModels.kt              # 与后端 backend/api/schemas.py 1:1 对齐的 DTO
-│   └── EditorModels.kt                # ViewportTransform、BrushStroke、三层文档与导出模型
-├── network/
-│   └── EraseGatewayApi.kt             # 唯一网络边界：仅访问后端 `/api/v1/*` 代理网关
-└── imaging/
-    ├── PreUploadImagePreparer.kt      # 端侧 EXIF 转正、HEIC->JPEG、长边压缩
-    ├── PaperCapturePort.kt            # CameraX 实时纸张边缘引导与拍照端口占位
-    └── PaperExportPort.kt             # MediaStore 相册 / PrintManager 打印 / 系统分享端口
-feature/
-├── editor/
-│   ├── ManualFallbackCanvasEngine.kt  # 双指缩放平移 vs 单指画笔手势仲裁与坐标正逆变换
-│   └── FallbackLayerComposer.kt       # Android Canvas/Skia 三层合成与长按对比契约
-└── workspace/
-    ├── PortraitWorkspaceUiState.kt    # 固定竖屏 UDF 不可变 UI 状态（含切后台恢复与底部拇指区）
-    └── PortraitWorkspaceContract.kt   # UDF Intent / Effect 与 ViewModel 契约接口
+## 构建与测试
+
+从本目录运行以下命令。根据本机安装位置设置 `ANDROID_HOME`。
+
+```bash
+ANDROID_HOME="$HOME/Library/Android/sdk" ./gradlew testDebugUnitTest assembleDebug
 ```
+
+JVM 测试使用本地 HTTP 模拟服务，覆盖网关 JSON 契约、鉴权与错误、部署子路径，上传前旋转裁剪计算、笔迹历史、坐标变换、工作区流程与后台恢复。调试 APK 位于 `app/build/outputs/apk/debug/app-debug.apk`。
+
+## 客户端分层
+
+| 包 | 职责 |
+| --- | --- |
+| `core/config` | 竖屏策略、网关 URL 校验与运行时配置。 |
+| `core/model` | 网关 DTO、坐标变换、画笔图层与导出模型。 |
+| `core/network` | OkHttp 网关客户端、表单上传、任务恢复、产物下载和 JSON 编解码。 |
+| `core/imaging` | 相机捕获端口、端侧 EXIF 转正与 JPEG 压缩、系统相册/分享/A4 打印适配器。 |
+| `feature/capture`、`feature/crop` | CameraX 预览与拍照、系统选图、旋转和裁剪。 |
+| `feature/editor` | 画笔、缩放平移、原图对比和三层合成导出。 |
+| `feature/settings` | 网关配置与匿名健康检查。 |
+| `feature/workspace` | 竖屏工作区状态、任务恢复与导出调度。 |
+
+`SharedPreferencesGatewaySettingsStore` 将网关地址和可选访问令牌保存在应用私有存储。默认地址为模拟器上的 `http://10.0.2.2:8000`。网关地址支持部署子路径，健康检查保持匿名，受保护请求仅向配置的网关同源地址发送令牌。
+
+未手动调整的试卷先在端侧按 EXIF 转正、压缩，再交给网关自动转正和切边。手动调整过的试卷按顺时针旋转、裁剪、压缩的顺序处理，并关闭网关自动转正和切边。Android 8.0 至 9 保存到相册需要系统存储权限。Android 10 及以上使用 MediaStore 保存到 `Pictures/PaperEraser`。
 
 ## 安全与架构红线
 
-1. **严禁在 APK / 资源 / BuildConfig / 源码中写入 `TEXTIN_APP_ID`、`TEXTIN_SECRET_CODE` 或直连 `api.textin.com`**。
-2. **固定竖屏 != 免方向校正**：竖持手机拍横版试卷或相机传感器旋转仍会产生方向偏差，上传前必须经由 `PreUploadImagePreparer` 执行 EXIF 转正，并保留后端 Stage 1 方向校正与切边拉平。
-3. **手势与窄屏适配**：采用 `hold_to_compare` / `toggle` 替代窄屏左右分屏；编辑态严格仲裁单指画笔与双指缩放平移。
+1. 供应商凭据仅由后端保管。Android 客户端的擦除请求统一发往 Paper Eraser 网关。
+2. 网络默认使用 HTTPS，明文 HTTP 仅开放给清单网络安全配置中的本地和临时联调地址。

@@ -5,6 +5,7 @@
 ## 当前批次范围（Phase 1）
 
 * **核心引擎**：基于前期 8 张真实小学练习册照片的横向对比实测（TextIn vs 百度智能云 V2 vs 有道智云），选定 **合合信息 TextIn (`handwritten_erase`)** 作为核心擦除引擎。
+* **Android 客户端**：Gradle 构建的 Jetpack Compose 固定竖屏应用，支持 CameraX 拍照、静态取景对齐框、系统相册选图、按需裁剪旋转、Canvas/Skia 画笔微调与原生导出。
 * **后端能力**：FastAPI 网关、TextIn 与 Mock 擦除适配器、带 TTL 的进程内图像产物和任务结果存储，以及本地 `.env` 加载。
 * **暂缓范围**：双模式（“题干重构 + 原版配图”）留待下一批次考虑，当前仅在架构接口层保留扩展位。
 
@@ -18,11 +19,11 @@
 
 ## 项目架构与目录说明
 
-本阶段采用 **原生 Android 固定竖屏客户端（Kotlin + Jetpack Compose + CameraX + Android Canvas/Skia + MVVM/UDF） + 后端端口/适配器（Hexagonal）代理网关 + 平台无关 TypeScript 协议/编辑器参考层** 的整体架构，围绕合合信息 TextIn 实测痛点建立独立前置预处理与手动微调兜底契约，并通过 `EraseMode` 策略注册表为 Phase 2 双模式保留扩展接缝。详细决策见 [ADR-001](docs/adr/001-phase1-erase-architecture.md)、[ADR-002](docs/adr/002-android-portrait-client-architecture.md)、[ADR-003](docs/adr/003-manual-crop-and-rotation-contract.md) 与 [ADR-004](docs/adr/004-aliyun-container-deployment.md)。
+本阶段采用 **原生 Android 固定竖屏客户端（Kotlin + Jetpack Compose + CameraX + Android Canvas/Skia + MVVM/UDF） + 后端端口/适配器（Hexagonal）代理网关 + 平台无关 TypeScript 协议/编辑器参考层** 的整体架构，围绕合合信息 TextIn 实测痛点建立独立前置预处理与手动微调兜底契约，并通过 `EraseMode` 策略注册表为 Phase 2 双模式保留扩展接缝。详细决策见 [ADR-001](docs/adr/001-phase1-erase-architecture.md)、[ADR-002](docs/adr/002-android-portrait-client-architecture.md)、[ADR-003](docs/adr/003-manual-crop-and-rotation-contract.md)、[ADR-004](docs/adr/004-aliyun-container-deployment.md) 与 [ADR-005](docs/adr/005-android-portrait-implementation.md)。
 
 ### 客户端形态定位
 
-* **`android/`（正式客户端形态 — Phase 1 架构骨架）**：面向 Android 手机固定竖屏（`android:screenOrientation="portrait"`），负责 CameraX 拍前边缘引导、端侧 EXIF 转正与长边预压缩、Android Canvas/Skia 三层画笔微调（单指涂抹 vs 双指缩放手势仲裁、长按对比）、切后台任务恢复，以及 `MediaStore` / 系统分享 / `PrintManager` 导出。
+* **`android/`（正式客户端形态 — Phase 1）**：面向 Android 手机固定竖屏（`android:screenOrientation="portrait"`），负责 CameraX 实机取景和静态纸张对齐框、端侧 EXIF 转正与长边预压缩、Android Canvas/Skia 三层画笔微调（单指涂抹 vs 双指缩放手势仲裁、长按对比）、切后台任务恢复，以及 `MediaStore` / 系统分享 / `PrintManager` 导出。
 * **`frontend/`（平台无关 TypeScript 协议与编辑器核心契约参考层）**：已彻底剥离浏览器 DOM（`HTMLCanvasElement` / `Blob` / `AbortSignal`）强耦合，作为跨端 HTTP DTO、坐标系变换与工作区状态机类型校验参考层。
 * **`backend/`（唯一 TextIn 安全代理网关与处理编排层）**：封装 TextIn 鉴权与调用、前置方向/切边拉平、临时产物存储与按 `task_id` 的断连恢复契约，**严禁任何客户端直连 TextIn**。
 
@@ -55,9 +56,10 @@ paper-eraser/
 │   │   ├── 001-phase1-erase-architecture.md          # Phase 1 核心管线与六边形架构决策
 │   │   ├── 002-android-portrait-client-architecture.md # 安卓固定竖屏原生客户端演进决策
 │   │   ├── 003-manual-crop-and-rotation-contract.md  # 手动裁剪选框与 90° 旋转确认契约
-│   │   └── 004-aliyun-container-deployment.md        # 阿里云单机容器化部署与同机多服务共存决策
+│   │   ├── 004-aliyun-container-deployment.md        # 阿里云单机容器化部署与同机多服务共存决策
+│   │   └── 005-android-portrait-implementation.md    # Phase 1 原生 Android 固定竖屏客户端实施方案
 │   └── kb/                           # 技术调研、实测报告与接口规范知识库
-├── android/                          # 原生 Android 固定竖屏客户端 Phase 1 架构骨架（Kotlin/Compose）
+├── android/                          # Phase 1 原生固定竖屏客户端（Gradle/Kotlin/Compose）
 │   ├── README.md                     # Android 架构分层与红线说明
 │   └── app/src/main/
 │       ├── AndroidManifest.xml       # 固定竖屏声明（android:screenOrientation="portrait"）
@@ -86,6 +88,17 @@ paper-eraser/
         ├── editor/                   # 平台无关画笔引擎（坐标正逆变换）与图层合成器契约
         └── state/                    # 固定竖屏工作区状态机契约（含切后台恢复与安全区状态）
 ```
+
+### 本地构建 Android 客户端
+
+使用 JDK 17 和 Android SDK 35，将 `ANDROID_HOME` 指向本机 SDK，运行以下命令构建调试 APK 并执行离线 JVM 测试。
+
+```bash
+cd android
+./gradlew testDebugUnitTest assembleDebug
+```
+
+在应用的网关设置中填写设备可访问的网关地址及访问令牌。调试 APK 输出到 `android/app/build/outputs/apk/debug/`。
 
 ### 本地运行网关
 
