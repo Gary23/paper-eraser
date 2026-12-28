@@ -179,7 +179,7 @@ class TextInEraserProvider:
                 "TextIn insufficient balance (code=40003).",
                 provider_request_id=request_id,
             )
-        if code in {40301, 40302}:
+        if 40301 <= code <= 40309:
             raise ProviderClientError(
                 f"TextIn client image error (code={code}).",
                 provider_request_id=request_id,
@@ -241,7 +241,8 @@ class TextInEraserProvider:
                     "attempt": attempt + 1,
                     "error_detail": error_detail or "ok",
                 }
-                logger.info(
+                log_fn = logger.warning if error_detail else logger.info
+                log_fn(
                     "provider=%(provider)s x_request_id=%(x_request_id)s "
                     "duration_ms=%(duration_ms)s attempt=%(attempt)s status=%(error_detail)s",
                     fields,

@@ -339,6 +339,7 @@ class TestTextInHTTPTransport(unittest.TestCase):
             (400, 40399, ProviderAuthError),
             (400, 40301, ProviderClientError),
             (400, 40302, ProviderClientError),
+            (400, 40303, ProviderClientError),
             (400, None, ProviderClientError),
             (400, 50001, ProviderClientError),
             (200, 40001, ProviderClientError),
