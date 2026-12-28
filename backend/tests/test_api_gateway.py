@@ -98,6 +98,7 @@ class TestApiGateway(unittest.TestCase):
         self.assertEqual(multipart["properties"]["file"], {"type": "string", "format": "binary"})
         self.assertIn("manual_rotation_degrees", multipart["properties"])
         self.assertIn("manual_crop_rect", multipart["properties"])
+        self.assertEqual(multipart["properties"]["max_long_edge_px"]["default"], 2400)
 
     def test_textin_without_transcoding_advertises_and_accepts_only_jpeg_png(self) -> None:
         settings = AppSettings(

@@ -265,7 +265,12 @@ _ERASE_OPENAPI_EXTRA: dict[str, Any] = {
                         "auto_orient": {"type": "boolean", "default": True},
                         "auto_crop_dewarp": {"type": "boolean", "default": True},
                         "normalize_size": {"type": "boolean", "default": True},
-                        "max_long_edge_px": {"type": "integer", "minimum": 1, "nullable": True},
+                        "max_long_edge_px": {
+                            "type": "integer",
+                            "minimum": 64,
+                            "default": 2400,
+                            "nullable": True,
+                        },
                         "manual_rotation_degrees": {
                             "type": "integer",
                             "enum": [0, 90, 180, 270],
