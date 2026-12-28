@@ -1,0 +1,22 @@
+# 备案前优先通过 SSH 隧道联调。临时开放公网 HTTP 时限制测试来源。
+# 生产 TextIn 必须配置 GATEWAY_ACCESS_TOKEN。HTTP 不加密令牌和图片。
+# 备案后启用下方 HTTPS 站点并同步更新 PUBLIC_BASE_URL。
+:80 {
+	handle_path /poetry/* {
+		reverse_proxy poetry-api:3001
+	}
+	handle_path /paper-eraser/* {
+		reverse_proxy paper-eraser-api:8000
+	}
+	reverse_proxy api:3000
+}
+
+# falimora.cn, www.falimora.cn {
+# 	handle_path /poetry/* {
+# 		reverse_proxy poetry-api:3001
+# 	}
+# 	handle_path /paper-eraser/* {
+# 		reverse_proxy paper-eraser-api:8000
+# 	}
+# 	reverse_proxy api:3000
+# }

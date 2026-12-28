@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import hmac
 import json
 import logging
 import re
@@ -12,10 +13,12 @@ from dataclasses import replace
 from typing import Any
 
 import anyio
-from fastapi import APIRouter, FastAPI, Request
+from fastapi import APIRouter, FastAPI, Request, Security
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
+from fastapi.security import APIKeyHeader, HTTPBearer
 from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import Headers
 from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.formparsers import MultiPartException
@@ -55,7 +58,7 @@ _UPLOAD_CHUNK_BYTES = 64 * 1024
 _MULTIPART_OVERHEAD_BYTES = 256 * 1024
 _MAX_MULTIPART_FILES = 1
 _MAX_MULTIPART_FIELDS = 10
-_DEFAULT_PREPROCESS_CONCURRENCY = 2
+_TOKEN_HEADER = "X-Paper-Eraser-Token"
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _TRUE_BOOLS = {"1", "true", "yes", "on"}
 _FALSE_BOOLS = {"0", "false", "no", "off"}
@@ -97,17 +100,50 @@ class _RequestBodyTooLargeError(Exception):
 class _GatewayGuardMiddleware:
     """Enforce upload body limits before multipart parsing and sanitize unexpected errors."""
 
-    def __init__(self, app: ASGIApp, *, max_body_bytes: int, path: str) -> None:
+    def __init__(
+        self,
+        app: ASGIApp,
+        *,
+        max_body_bytes: int,
+        max_in_flight_erases: int,
+        access_token: str,
+        root_path: str,
+    ) -> None:
         self.app = app
         self._max_body_bytes = max_body_bytes
-        self._path = path
+        self._erase_slots = anyio.CapacityLimiter(max_in_flight_erases)
+        self._access_token = access_token.encode()
+        self._root_path = root_path
+
+    def _authorized(self, headers: Headers) -> bool:
+        scheme, _, bearer = headers.get("authorization", "").partition(" ")
+        api_key = headers.get(_TOKEN_HEADER, "")
+        return hmac.compare_digest(api_key.encode("latin-1"), self._access_token) or (
+            scheme.lower() == "bearer"
+            and hmac.compare_digest(bearer.strip().encode("latin-1"), self._access_token)
+        )
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
 
-        enforce_limit = scope.get("method") == "POST" and scope.get("path") == self._path
+        path = scope["path"]
+        root_path = scope.get("root_path") or self._root_path
+        scope["root_path"] = root_path
+        if root_path and path.startswith(root_path + "/"):
+            path = path[len(root_path):]
+        if self._access_token and (
+            path == ROUTE_ERASE or path.startswith((f"{ROUTE_TASKS}/", f"{ROUTE_ARTIFACTS}/"))
+        ) and not self._authorized(Headers(scope=scope)):
+            response = _api_error_response(
+                401, "UNAUTHORIZED", "Missing or invalid gateway access token.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+            await response(scope, receive, send)
+            return
+
+        enforce_limit = scope["method"] == "POST" and path == ROUTE_ERASE
         if enforce_limit:
             content_length = _parse_content_length(scope.get("headers", []))
             if content_length is not None and content_length < 0:
@@ -141,6 +177,18 @@ class _GatewayGuardMiddleware:
                 response_started = True
             await send(message)
 
+        if enforce_limit:
+            try:
+                self._erase_slots.acquire_nowait()
+            except anyio.WouldBlock:
+                response = _api_error_response(
+                    503, ErrorCode.PROVIDER_TRANSIENT_ERROR.value,
+                    "Erase gateway is busy; please retry.",
+                    retryable=True, headers={"Retry-After": "3"},
+                )
+                await response(scope, receive, send)
+                return
+
         try:
             await self.app(scope, limited_receive, tracked_send)
         except _RequestBodyTooLargeError:
@@ -158,6 +206,9 @@ class _GatewayGuardMiddleware:
                     500, "INTERNAL_ERROR", "An unexpected gateway error occurred."
                 )
                 await response(scope, receive, send)
+        finally:
+            if enforce_limit:
+                self._erase_slots.release()
 
 
 def _parse_content_length(headers: list[tuple[bytes, bytes]]) -> int | None:
@@ -170,8 +221,17 @@ def _parse_content_length(headers: list[tuple[bytes, bytes]]) -> int | None:
     return None
 
 
-def _api_error_response(status_code: int, code: str, message: str) -> JSONResponse:
-    return JSONResponse(ApiErrorDTO(code, message, False).to_dict(), status_code=status_code)
+def _api_error_response(
+    status_code: int,
+    code: str,
+    message: str,
+    *,
+    retryable: bool = False,
+    headers: dict[str, str] | None = None,
+) -> JSONResponse:
+    return JSONResponse(
+        ApiErrorDTO(code, message, retryable).to_dict(), status_code=status_code, headers=headers
+    )
 
 
 def _read_upload(file: StarletteUploadFile, limit: int) -> bytes:
@@ -350,14 +410,20 @@ def _build_router(
     options: PreprocessOptions,
     constraints: ClientUploadConstraints,
     preprocess_limiter: anyio.CapacityLimiter,
+    token_required: bool,
 ) -> APIRouter:
     router = APIRouter()
+    # The middleware enforces auth before any parsing. These dependencies describe it in OpenAPI.
+    security = [
+        Security(APIKeyHeader(name=_TOKEN_HEADER, auto_error=False)),
+        Security(HTTPBearer(auto_error=False)),
+    ] if token_required else []
 
     @router.get(ROUTE_HEALTH)
     def get_health() -> HealthStatusDTO:
         return controller.get_health()
 
-    @router.post(ROUTE_ERASE, openapi_extra=_ERASE_OPENAPI_EXTRA)
+    @router.post(ROUTE_ERASE, openapi_extra=_ERASE_OPENAPI_EXTRA, dependencies=security)
     async def submit_erase(request: Request) -> EraseResponseDTO:
         try:
             form = await request.form(
@@ -420,14 +486,14 @@ def _build_router(
         )
         return await anyio.to_thread.run_sync(call, limiter=preprocess_limiter)
 
-    @router.get(f"{ROUTE_TASKS}/{{task_id}}")
+    @router.get(f"{ROUTE_TASKS}/{{task_id}}", dependencies=security)
     def get_task(task_id: str) -> EraseResponseDTO:
         validated = _validate_task_id(task_id)
         if validated is None:
             raise InvalidImageError("Invalid task_id format.")
         return controller.get_task(validated)
 
-    @router.get(f"{ROUTE_ARTIFACTS}/{{artifact_id}}", response_class=Response)
+    @router.get(f"{ROUTE_ARTIFACTS}/{{artifact_id}}", response_class=Response, dependencies=security)
     def get_artifact(artifact_id: str) -> Response:
         image = controller.get_artifact(artifact_id)
         return Response(
@@ -446,11 +512,12 @@ def _register_error_handlers(app: FastAPI, settings: AppSettings) -> None:
         if isinstance(exc, InvalidImageError):
             message = exc.message
         request_id = exc.provider_request_id
-        if request_id and any(
-            credential and credential in request_id
-            for credential in (settings.textin.app_id, settings.textin.secret_code)
-        ):
-            request_id = None
+        for credential in (settings.textin.app_id, settings.textin.secret_code,
+                           settings.gateway_access_token):
+            if credential:
+                message = message.replace(credential, "***")
+                if request_id and credential in request_id:
+                    request_id = None
         error = ApiErrorDTO(exc.code.value, message, exc.retryable, request_id)
         return JSONResponse(error.to_dict(), status_code=status)
 
@@ -487,15 +554,17 @@ def create_app(
     artifact_store: ArtifactStore | None = None,
     task_store: TaskResultStore | None = None,
     load_dotenv: bool = True,
-    preprocess_concurrency: int = _DEFAULT_PREPROCESS_CONCURRENCY,
+    preprocess_concurrency: int | None = None,
 ) -> FastAPI:
     """Build the gateway and its default adapters with optional dependency injection."""
-    if preprocess_concurrency <= 0:
-        raise ConfigurationError("preprocess_concurrency must be positive.")
     if settings is None:
         if load_dotenv:
             load_dotenv_into_env()
         settings = AppSettings.from_env()
+    if preprocess_concurrency is None:
+        preprocess_concurrency = settings.preprocess_concurrency
+    if preprocess_concurrency <= 0:
+        raise ConfigurationError("preprocess_concurrency must be positive.")
 
     owned_provider: TextInEraserProvider | None = None
     if eraser_provider is None:
@@ -507,7 +576,10 @@ def create_app(
             raise ConfigurationError("Unsupported erase provider configuration.")
 
     if artifact_store is None:
-        artifact_store = InMemoryArtifactStore(ttl_seconds=settings.artifact_ttl_seconds)
+        artifact_store = InMemoryArtifactStore(
+            ttl_seconds=settings.artifact_ttl_seconds,
+            max_total_bytes=settings.artifact_max_total_mb * 1024 * 1024,
+        )
     if task_store is None:
         task_store = InMemoryTaskResultStore(ttl_seconds=settings.artifact_ttl_seconds)
     if preprocessor is None:
@@ -549,19 +621,25 @@ def create_app(
             if owned_provider is not None:
                 await run_in_threadpool(owned_provider.close)
 
-    app = FastAPI(title="Paper Eraser", lifespan=lifespan)
+    app = FastAPI(
+        title="Paper Eraser", lifespan=lifespan,
+        redirect_slashes=False,
+    )
     app.include_router(
         _build_router(
             controller,
             options=settings.preprocess.to_options(),
             constraints=constraints,
             preprocess_limiter=preprocess_limiter,
+            token_required=bool(settings.gateway_access_token),
         )
     )
     _register_error_handlers(app, settings)
     app.add_middleware(
         _GatewayGuardMiddleware,
         max_body_bytes=constraints.max_upload_bytes + _MULTIPART_OVERHEAD_BYTES,
-        path=ROUTE_ERASE,
+        max_in_flight_erases=settings.max_in_flight_erases or preprocess_concurrency,
+        access_token=settings.gateway_access_token,
+        root_path=settings.api_root_path,
     )
     return app

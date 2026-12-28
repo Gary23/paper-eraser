@@ -9,6 +9,7 @@ Security rules (see AGENTS.md & docs/kb/03-textin-api-and-security.md):
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -20,6 +21,30 @@ from paper_eraser.domain.errors import ConfigurationError
 from paper_eraser.domain.models import ClientUploadConstraints, PreprocessOptions
 
 DEFAULT_TEXTIN_ENDPOINT = "https://api.textin.com/ai/service/v1/handwritten_erase"
+_ROOT_PATH_SEGMENT = re.compile(r"[A-Za-z0-9._~-]+")
+
+
+def _normalize_api_root_path(value: str) -> str:
+    if not value.strip():
+        return ""
+    segments = [segment for segment in value.split("/") if segment]
+    if any(
+        not _ROOT_PATH_SEGMENT.fullmatch(segment) or segment in {".", ".."}
+        for segment in segments
+    ):
+        raise ConfigurationError("API_ROOT_PATH must contain only URL path segments.")
+    return "".join(f"/{segment}" for segment in segments)
+
+
+def _parse_minimum_int(value: str, name: str, minimum: int) -> int:
+    message = f"{name} must be an integer >= {minimum}."
+    try:
+        parsed = int(value)
+    except ValueError:
+        raise ConfigurationError(message) from None
+    if parsed < minimum:
+        raise ConfigurationError(message)
+    return parsed
 
 
 def load_dotenv_into_env(env_path: Path | str = ".env", *, override: bool = False) -> bool:
@@ -110,6 +135,32 @@ class AppSettings:
     artifact_ttl_seconds: int = 1800
     textin: TextInSettings = field(default_factory=TextInSettings)
     preprocess: PreprocessSettings = field(default_factory=PreprocessSettings)
+    api_root_path: str = ""
+    preprocess_concurrency: int = 2
+    gateway_access_token: str = field(default="", repr=False)
+    max_in_flight_erases: int | None = None
+    artifact_max_total_mb: int = 256
+
+    def __post_init__(self) -> None:
+        token = self.gateway_access_token.strip()
+        object.__setattr__(self, "gateway_access_token", token)
+        if (
+            self.app_env.lower() == "production"
+            and self.eraser_provider == "textin"
+            and len(token) < 16
+        ):
+            raise ConfigurationError("GATEWAY_ACCESS_TOKEN must contain at least 16 characters.")
+        if self.max_in_flight_erases is not None and self.max_in_flight_erases < 1:
+            raise ConfigurationError("MAX_IN_FLIGHT_ERASES must be an integer >= 1.")
+        if self.artifact_max_total_mb < 8:
+            raise ConfigurationError("ARTIFACT_MAX_TOTAL_MB must be an integer >= 8.")
+
+    def __repr__(self) -> str:
+        masked = "***" if self.gateway_access_token else "<empty>"
+        return (
+            f"AppSettings(app_env={self.app_env!r}, eraser_provider={self.eraser_provider!r}, "
+            f"textin={self.textin!r}, gateway_access_token={masked!r})"
+        )
 
     def build_artifact_url_prefix(self, route_prefix: str = "/api/v1/artifacts") -> str:
         """Build an absolute URL prefix for mobile clients or fall back to relative path."""
@@ -142,6 +193,7 @@ class AppSettings:
             max_payload_mb=int(source.get("PREPROCESS_MAX_PAYLOAD_MB", "8")),
             jpeg_quality=int(source.get("PREPROCESS_JPEG_QUALITY", "90")),
         )
+        in_flight = source.get("MAX_IN_FLIGHT_ERASES", "").strip()
         return cls(
             app_env=source.get("APP_ENV", "development").strip(),
             log_level=source.get("APP_LOG_LEVEL", "INFO").strip().upper(),
@@ -152,4 +204,15 @@ class AppSettings:
             artifact_ttl_seconds=int(source.get("ARTIFACT_TTL_SECONDS", "1800")),
             textin=textin_settings,
             preprocess=preprocess_settings,
+            api_root_path=_normalize_api_root_path(source.get("API_ROOT_PATH", "")),
+            preprocess_concurrency=_parse_minimum_int(
+                source.get("PREPROCESS_CONCURRENCY", "2"), "PREPROCESS_CONCURRENCY", 1
+            ),
+            gateway_access_token=source.get("GATEWAY_ACCESS_TOKEN", ""),
+            max_in_flight_erases=(
+                _parse_minimum_int(in_flight, "MAX_IN_FLIGHT_ERASES", 1) if in_flight else None
+            ),
+            artifact_max_total_mb=_parse_minimum_int(
+                source.get("ARTIFACT_MAX_TOTAL_MB", "256"), "ARTIFACT_MAX_TOTAL_MB", 8
+            ),
         )

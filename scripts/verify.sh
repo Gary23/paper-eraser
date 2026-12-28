@@ -34,6 +34,7 @@ if [[ -e .git ]]; then
     echo "[check] Git tracked files"
     git ls-files -z -- \
         ':(glob)**/.env' ':(glob)**/.env.*' ':(exclude,glob)**/.env.example' \
+        ':(exclude,top)deploy/.env.production.example' \
         ':(glob)**/*.apk' ':(glob)**/*.aab' ':(glob)**/*.keystore' \
         ':(glob)**/*.jks' ':(glob)**/local.properties' |
         "$PYTHON_BIN" -c '
@@ -48,6 +49,10 @@ sys.exit(bool(paths))
 else
     echo "[skip] Git tracked files (.git not present)"
 fi
+
+echo "[check] Bash syntax"
+bash -n scripts/verify.sh
+bash -n scripts/deploy_aliyun.sh
 
 echo "[check] Python syntax"
 "$PYTHON_BIN" -m compileall -q backend/src backend/tests

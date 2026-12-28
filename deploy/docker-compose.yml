@@ -1,0 +1,24 @@
+name: paper-eraser
+
+services:
+  paper-eraser-api:
+    image: paper-eraser-api:current
+    build:
+      context: ..
+      dockerfile: Dockerfile
+      args:
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://mirrors.aliyun.com/pypi/simple/}
+    container_name: paper-eraser-api
+    restart: unless-stopped
+    env_file: [".env"]
+    ports: ["127.0.0.1:8000:8000"]
+    networks: ["app_default"]
+    mem_limit: 768m
+    cpus: "1.5"
+    init: true
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp:size=64m"]
+
+networks:
+  app_default:
+    external: true

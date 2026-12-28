@@ -433,6 +433,19 @@ class TestSecurityGuardrails(unittest.TestCase):
             parts = ast.unparse(child.func).split(".")
             parts[0] = bindings.get(parts[0], parts[0])
             qualified = ".".join(parts)
+            if qualified == "httpx.AsyncClient":
+                keywords = {keyword.arg: keyword.value for keyword in child.keywords}
+                transport = keywords.get("transport")
+                if (
+                    not child.args
+                    and keywords.keys() <= {"transport", "base_url"}
+                    and isinstance(transport, ast.Call)
+                    and isinstance(transport.func, ast.Attribute)
+                    and isinstance(transport.func.value, ast.Name)
+                    and bindings.get(transport.func.value.id) == "httpx"
+                    and transport.func.attr == "ASGITransport"
+                ):
+                    continue
             self.assertNotIn(
                 qualified,
                 FORBIDDEN_HTTP_CALLS,
@@ -454,9 +467,39 @@ class TestSecurityGuardrails(unittest.TestCase):
         )
 
     def test_verify_script_is_executable(self) -> None:
-        script = ROOT / "scripts/verify.sh"
-        self.assertTrue(script.is_file(), "scripts/verify.sh is missing")
-        self.assertTrue(os.access(script, os.X_OK), "scripts/verify.sh must be executable")
+        for name in ("verify.sh", "deploy_aliyun.sh"):
+            script = ROOT / "scripts" / name
+            self.assertTrue(script.is_file(), f"{name} is missing")
+            self.assertTrue(os.access(script, os.X_OK), f"{name} must be executable")
+
+    def test_container_context_excludes_sensitive_and_unneeded_files(self) -> None:
+        patterns = set(read(ROOT / ".dockerignore").splitlines())
+        required = {".env", ".env.*", "**/.env", "**/.env.*", ".venv/", "tmp/", "android/"}
+        self.assertTrue(required <= patterns)
+        self.assertFalse(any(pattern.startswith("!") for pattern in patterns))
+
+    def test_container_runs_one_worker_as_non_root(self) -> None:
+        dockerfile = read(ROOT / "Dockerfile")
+        self.assertEqual(re.findall(r"(?m)^USER (.+)$", dockerfile), ["appuser"])
+        command = json.loads(dockerfile.split("\nCMD ", 1)[1])
+        self.assertEqual(command.count("--workers"), 1)
+        self.assertEqual(command[command.index("--workers") + 1], "1")
+
+    def test_deployment_files_have_no_embedded_credentials(self) -> None:
+        deploy = ROOT / "deploy"
+        template = deploy / ".env.production.example"
+        self.assertCountEqual(
+            re.findall(r"(?m)^(?:TEXTIN_(?:APP_ID|SECRET_CODE)|GATEWAY_ACCESS_TOKEN)=$", read(template)),
+            ["TEXTIN_APP_ID=", "TEXTIN_SECRET_CODE=", "GATEWAY_ACCESS_TOKEN="],
+        )
+        for path in deploy.rglob("*"):
+            if path.is_file() and (not path.name.startswith(".env") or path == template):
+                source = read(path)
+                self.assertFalse(HARDCODED_CREDENTIAL.search(source), path.name)
+                self.assertFalse(
+                    re.search(r"(?mi)^[ \t]*TEXTIN_(?:APP_ID|SECRET_CODE)[ \t]*=[ \t]*\S", source),
+                    path.name,
+                )
 
 
 class TestCrossEndContracts(unittest.TestCase):

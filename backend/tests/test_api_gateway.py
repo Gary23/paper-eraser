@@ -5,10 +5,12 @@ from __future__ import annotations
 import base64
 import os
 import unittest
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from io import BytesIO
+from threading import Event
 from unittest.mock import Mock, patch
 
+import anyio
 import httpx
 import pillow_heif
 from fastapi.testclient import TestClient
@@ -17,9 +19,10 @@ from PIL import Image
 pillow_heif.register_heif_opener()
 
 from paper_eraser.adapters import InMemoryArtifactStore, NoopPreprocessor, TextInEraserProvider
+from paper_eraser.adapters.providers import MockEraserProvider
 from paper_eraser.api import create_app
 from paper_eraser.config import AppSettings, PreprocessSettings, TextInSettings
-from paper_eraser.domain.errors import ConfigurationError
+from paper_eraser.domain.errors import ConfigurationError, InvalidImageError
 from paper_eraser.domain.models import ImagePayload, PreprocessOptions, PreprocessResult
 
 if __package__:
@@ -42,6 +45,12 @@ HEIC = _make_image("HEIF", 320, 240)
 WEBP = _make_image("WEBP", 64, 48)
 BMP = _make_image("BMP", 32, 24)
 JPEG_UPLOAD = {"file": ("paper.jpg", JPEG, "image/jpeg")}
+OFFLINE_GATEWAY_TOKEN = "offline-gateway-fixture"
+
+
+async def _unread_upload() -> AsyncIterator[bytes]:
+    raise AssertionError("The gateway read a rejected request body.")
+    yield b""
 
 
 class RecordingPreprocessor(NoopPreprocessor):
@@ -99,6 +108,218 @@ class TestApiGateway(unittest.TestCase):
         self.assertIn("manual_rotation_degrees", multipart["properties"])
         self.assertIn("manual_crop_rect", multipart["properties"])
         self.assertEqual(multipart["properties"]["max_long_edge_px"]["default"], 2400)
+
+    def test_api_root_path_normalizes_slashes_and_rejects_invalid_paths(self) -> None:
+        cases = {
+            "": "",
+            " \t": "",
+            "//": "",
+            "paper-eraser/": "/paper-eraser",
+            "//apps///paper-eraser//": "/apps/paper-eraser",
+        }
+        for raw, expected in cases.items():
+            with self.subTest(raw=raw):
+                settings = AppSettings.from_env({"API_ROOT_PATH": raw})
+                self.assertEqual(settings.api_root_path, expected)
+        for raw in ("https://example.com/paper", "paper?x", "paper#x", "paper root", " /paper"):
+            with self.subTest(raw=raw), self.assertRaisesRegex(ConfigurationError, "API_ROOT_PATH"):
+                AppSettings.from_env({"API_ROOT_PATH": raw})
+
+    def test_subpath_proxy_docs_and_upload_guard(self) -> None:
+        settings = AppSettings.from_env({
+            "API_ROOT_PATH": "paper-eraser/",
+            "PREPROCESS_MAX_PAYLOAD_MB": "1",
+            "PUBLIC_BASE_URL": "https://gateway.example/paper-eraser/",
+        })
+        with TestClient(create_app(settings)) as client:
+            docs = client.get("/docs")
+            self.assertEqual(docs.status_code, 200)
+            self.assertIn("url: '/paper-eraser/openapi.json'", docs.text)
+            self.assertEqual(client.get("/openapi.json").json()["servers"], [{"url": "/paper-eraser"}])
+            for prefix in ("", "/paper-eraser"):
+                health = client.get(f"{prefix}/api/v1/health")
+                self.assertEqual(health.status_code, 200)
+                self.assertEqual(
+                    health.json()["artifact_url_prefix"],
+                    "https://gateway.example/paper-eraser/api/v1/artifacts",
+                )
+                trailing = client.get(f"{prefix}/api/v1/health/", follow_redirects=False)
+                self.assertEqual(trailing.status_code, 404)
+                self.assertNotIn("location", trailing.headers)
+            self.assertEqual(client.post("/api/v1/erase", files=JPEG_UPLOAD).status_code, 200)
+            for path in ("/api/v1/erase", "/paper-eraser/api/v1/erase"):
+                with self.subTest(path=path):
+                    response = client.post(path, headers={"Content-Length": str(2 * 1024**2)})
+                    self.assert_api_error(response, 413, "IMAGE_TOO_LARGE")
+
+    def test_production_textin_requires_a_gateway_token_at_startup(self) -> None:
+        production = {"APP_ENV": "PRODUCTION", "ERASER_PROVIDER": "textin"}
+        for raw in ("", "   ", " " + "x" * 15 + " "):
+            with (
+                self.subTest(raw=raw),
+                patch.dict(os.environ, production | {"GATEWAY_ACCESS_TOKEN": raw}, clear=True),
+                self.assertRaisesRegex(ConfigurationError, "GATEWAY_ACCESS_TOKEN"),
+            ):
+                create_app(load_dotenv=False)
+        settings = AppSettings.from_env(
+            production | {"GATEWAY_ACCESS_TOKEN": f" {OFFLINE_GATEWAY_TOKEN} "}
+        )
+        self.assertEqual(settings.gateway_access_token, OFFLINE_GATEWAY_TOKEN)
+        self.assertNotIn(OFFLINE_GATEWAY_TOKEN, repr(settings))
+        self.assertIn("***", repr(settings))
+        self.assertIn("<empty>", repr(AppSettings(app_env="production", eraser_provider="mock")))
+
+    def test_gateway_auth_covers_proxied_routes_before_body_read(self) -> None:
+        app = create_app(
+            AppSettings(gateway_access_token=OFFLINE_GATEWAY_TOKEN, api_root_path="/paper-eraser"),
+            preprocessor=NoopPreprocessor(),
+        )
+
+        async def exercise() -> None:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+            ) as client:
+                for prefix in ("", "/paper-eraser"):
+                    for headers in ({}, {"X-Paper-Eraser-Token": "invalid"}, {
+                        "Authorization": f"Basic {OFFLINE_GATEWAY_TOKEN}",
+                    }):
+                        response = await client.post(
+                            f"{prefix}/api/v1/erase",
+                            params={"token": OFFLINE_GATEWAY_TOKEN},
+                            headers={"Content-Length": str(10 * 1024**2), **headers},
+                            content=_unread_upload(),
+                        )
+                        self.assert_api_error(response, 401, "UNAUTHORIZED")
+                        self.assertEqual(response.headers["www-authenticate"], "Bearer")
+                    for path in ("/api/v1/health", "/docs", "/openapi.json"):
+                        self.assertEqual((await client.get(prefix + path)).status_code, 200)
+
+                for header, value in (
+                    ("X-Paper-Eraser-Token", OFFLINE_GATEWAY_TOKEN),
+                    ("Authorization", f"bEaReR {OFFLINE_GATEWAY_TOKEN}"),
+                ):
+                    headers = {header: value}
+                    response = await client.post(
+                        "/paper-eraser/api/v1/erase", headers=headers, files=JPEG_UPLOAD
+                    )
+                    self.assertEqual(response.status_code, 200)
+                    result = response.json()
+                    for path in (
+                        f"/api/v1/tasks/{result['task_id']}",
+                        f"/api/v1/artifacts/{result['erased_artifact_id']}",
+                    ):
+                        self.assert_api_error(await client.get(path), 401, "UNAUTHORIZED")
+                        self.assertEqual((await client.get(path, headers=headers)).status_code, 200)
+
+        anyio.run(exercise)
+        schema = app.openapi()
+        self.assertEqual(schema["components"]["securitySchemes"]["APIKeyHeader"]["name"],
+                         "X-Paper-Eraser-Token")
+        self.assertEqual(schema["components"]["securitySchemes"]["HTTPBearer"]["scheme"], "bearer")
+        for path, method in (
+            ("/api/v1/erase", "post"),
+            ("/api/v1/tasks/{task_id}", "get"),
+            ("/api/v1/artifacts/{artifact_id}", "get"),
+        ):
+            self.assertCountEqual(
+                schema["paths"][path][method]["security"], [{"APIKeyHeader": []}, {"HTTPBearer": []}]
+            )
+        self.assertNotIn("security", schema["paths"]["/api/v1/health"]["get"])
+
+    def test_gateway_token_is_redacted_from_domain_error_fields(self) -> None:
+        preprocessor = NoopPreprocessor()
+        failure = InvalidImageError(f"Invalid image with {OFFLINE_GATEWAY_TOKEN}")
+        failure.provider_request_id = OFFLINE_GATEWAY_TOKEN
+        with (
+            patch.object(preprocessor, "preprocess", side_effect=failure),
+            TestClient(create_app(
+                AppSettings(gateway_access_token=OFFLINE_GATEWAY_TOKEN), preprocessor=preprocessor
+            )) as client,
+        ):
+            response = client.post(
+                "/api/v1/erase", files=JPEG_UPLOAD,
+                headers={"X-Paper-Eraser-Token": OFFLINE_GATEWAY_TOKEN},
+            )
+        self.assert_api_error(response, 400, "INVALID_IMAGE")
+        self.assertNotIn(OFFLINE_GATEWAY_TOKEN, response.text)
+        self.assertIsNone(response.json()["provider_request_id"])
+
+    def test_busy_gateway_rejects_before_body_read_and_releases_slot(self) -> None:
+        provider = MockEraserProvider()
+        original_erase = provider.erase
+        release_provider = Event()
+
+        async def exercise() -> None:
+            provider_entered = anyio.Event()
+
+            def block_then_erase(image: ImagePayload) -> object:
+                anyio.from_thread.run_sync(provider_entered.set)
+                if not release_provider.wait(timeout=5):
+                    raise TimeoutError("The busy gateway request did not finish promptly.")
+                return original_erase(image)
+
+            settings = AppSettings.from_env({"MAX_IN_FLIGHT_ERASES": "1"})
+            app = create_app(settings, preprocessor=NoopPreprocessor(), eraser_provider=provider)
+            with patch.object(provider, "erase", side_effect=block_then_erase):
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+                ) as client:
+                    async def first_upload() -> None:
+                        response = await client.post("/api/v1/erase", files=JPEG_UPLOAD)
+                        self.assertEqual(response.status_code, 200)
+
+                    async with anyio.create_task_group() as tasks:
+                        tasks.start_soon(first_upload)
+                        try:
+                            with anyio.fail_after(3):
+                                await provider_entered.wait()
+                                response = await client.post("/api/v1/erase", content=_unread_upload())
+                            self.assert_api_error(
+                                response, 503, "PROVIDER_TRANSIENT_ERROR", retryable=True
+                            )
+                            self.assertEqual(response.headers["retry-after"], "3")
+                        finally:
+                            release_provider.set()
+                    response = await client.post("/api/v1/erase", files=JPEG_UPLOAD)
+                    self.assertEqual(response.status_code, 200)
+
+        anyio.run(exercise)
+
+    def test_resource_settings_validate_bounds_and_wire_artifact_store(self) -> None:
+        for key, invalid_values in (
+            ("MAX_IN_FLIGHT_ERASES", ("0", "-1", "1.5")),
+            ("ARTIFACT_MAX_TOTAL_MB", ("7", "", "invalid")),
+        ):
+            for raw in invalid_values:
+                with self.subTest(key=key, raw=raw), self.assertRaisesRegex(ConfigurationError, key):
+                    AppSettings.from_env({key: raw})
+        with patch(
+            "paper_eraser.api.app.InMemoryArtifactStore", wraps=InMemoryArtifactStore
+        ) as store_type:
+            create_app(AppSettings.from_env({"ARTIFACT_MAX_TOTAL_MB": "96"}))
+        store_type.assert_called_once_with(ttl_seconds=1800, max_total_bytes=96 * 1024**2)
+
+    def test_preprocess_concurrency_comes_from_settings_with_optional_override(self) -> None:
+        self.assertEqual(AppSettings.from_env({}).preprocess_concurrency, 2)
+        with (
+            patch.dict(os.environ, {"PREPROCESS_CONCURRENCY": "1"}, clear=True),
+            patch("paper_eraser.api.app.anyio.CapacityLimiter", wraps=anyio.CapacityLimiter) as limit,
+        ):
+            create_app(load_dotenv=False)
+            limit.assert_called_once_with(1)
+            limit.reset_mock()
+            create_app(load_dotenv=False, preprocess_concurrency=3)
+            limit.assert_called_once_with(3)
+
+    def test_preprocess_concurrency_rejects_invalid_values(self) -> None:
+        for raw in ("0", "-1", "1.5", "invalid", ""):
+            with (
+                self.subTest(raw=raw),
+                self.assertRaisesRegex(ConfigurationError, "PREPROCESS_CONCURRENCY"),
+            ):
+                AppSettings.from_env({"PREPROCESS_CONCURRENCY": raw})
+        with self.assertRaisesRegex(ConfigurationError, "preprocess_concurrency"):
+            create_app(AppSettings(preprocess_concurrency=-1))
 
     def test_textin_without_transcoding_advertises_and_accepts_only_jpeg_png(self) -> None:
         settings = AppSettings(
