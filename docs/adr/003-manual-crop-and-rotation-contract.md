@@ -23,16 +23,18 @@
 
 ## 2. 架构决策
 
-### 决策 1：在固定竖屏 Android 与工作区状态机中插入 `CROP_ROTATE_REVIEW` 拍后确认步骤
+### 决策 1：在固定竖屏 Android 与工作区状态机中提供可选的 `CROP_ROTATE_REVIEW` 调整能力
 
-在 `capture / gallery pick` 与 `pre-compression / upload` 之间新增 **`crop_rotate_review`（`CROP_ROTATE_REVIEW`）** 阶段：
+在 `capture / gallery pick` 与 `pre-compression / upload` 之间支持**可选的 `crop_rotate_review`（`CROP_ROTATE_REVIEW`）** 阶段——**App 默认主流程允许直接一键擦除（不强制拦截确认），旋转与裁剪选框作为按需触发的可选项**：
 
 ```text
 Capture / Gallery Pick
-  ──▶ [crop_rotate_review / CROP_ROTATE_REVIEW]
-        - 90° 顺时针旋转按钮（0° → 90° → 180° → 270° → 0° 循环）
-        - 可调节归一化裁剪选框 NormalizedCropRect（[0.0, 1.0] 坐标）
-        - 重置按钮（恢复 rotation=0° 与全幅选框）
+  ├──(默认直达)────────────────────────────────────────┐
+  └──(可选微调)─▶ [crop_rotate_review / CROP_ROTATE_REVIEW] │
+                    - 90° 顺时针旋转按钮（0°→90°→180°→270°） │
+                    - 可调节归一化裁剪选框 NormalizedCropRect   │
+                    - 重置按钮（恢复 rotation=0° 与全幅选框）  │
+  ◀────────────────────────────────────────────────────┘
   ──▶ Pre-compression / Upload（Stage 0 / Stage 1）
   ──▶ Erase & Manual Brush Fallback（Stage 2 / Stage 3）
 ```
@@ -64,7 +66,7 @@ Capture / Gallery Pick
 * **端云协作清晰**：端侧本地裁剪节省上行带宽；后端显式参数保证 API 契约自洽，便于非移动端调用与离线测试验证。
 
 ### 已知权衡
-* **多一步拍后交互**：增加了 `CROP_ROTATE_REVIEW` 确认步骤，但可通过默认全幅选框与一键确认将正常正拍场景的额外操作成本控制在一次点击内。
+* **交互简洁性优先**：`CROP_ROTATE_REVIEW` 仅作为可选能力暴露，常规正拍场景默认直接发起擦除，避免每次多出额外确认页面。
 * **契约同步要求**：`manual_rotation_degrees`、`manual_crop_rect` / `NormalizedCropRect` 与 `crop_rotate_review` 需在后续实施批次中于后端 Python、参考层 TypeScript 与 Android Kotlin 之间保持 1:1 字段与枚举同步。
 
 ---
