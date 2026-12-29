@@ -10,9 +10,10 @@
   * 实现 Phase 1 容器化与阿里云服务器部署产物及配套配置，包括 `Dockerfile`、`.dockerignore`、`deploy/` 编排与反向代理配置模板、`scripts/deploy_aliyun.sh` 部署脚本、生产反向代理子路径 `API_ROOT_PATH` 配置（及 `PREPROCESS_CONCURRENCY` 等运行时资源限制配置），以及相关架构决策与运维部署文档。
   * 实现 `android/` 下的 Phase 1 固定竖屏原生 Android 客户端与构建工程：包括 Gradle 工程与包装器（`android/gradlew`、`gradle/wrapper/`、Kotlin DSL `build.gradle.kts`、`compileSdk 35`）、固定竖屏 Jetpack Compose UI、CameraX 实机取景与系统 Photo Picker 选图、可选裁剪选框与 90° 旋转调整流（`CROP_ROTATE_REVIEW`）、Stage 0 端侧预处理 `PreUploadImagePreparer`、OkHttp `EraseGatewayApi`（携带 `X-Paper-Eraser-Token` / `Authorization: Bearer` 鉴权头）、`ManualFallbackCanvasEngine` 与三层 Android Canvas/Skia 合成器（双指缩放平移 vs 单指画笔仲裁、撤销/重做、长按对比）、`MediaStore` / `FileProvider` / `PrintManager` 导出，以及离线 Android JVM 单元测试。
   * 实现 Phase 1 轻量级管理员账号 + 内测邀请码认证闭环（详见 `docs/adr/006-invite-admin-auth-architecture.md`）：包括基于 Python 标准库 `sqlite3` 的独立隔离认证存储 `AuthStore`（持久化至 Docker 独立数据卷 `/app/data`，管理管理员账号、内测邀请码与会话吊销，严禁耦合宿主机 `/opt/app` 的 `app-postgres-1`）、Python 标准库 `scrypt` 密码哈希与 HS256 签名 Bearer 会话令牌、`/api/v1/auth/*` 认证端点与登录/邀请码接口限流、服务端管理员 CLI（创建/重置管理员、生成/吊销邀请码、禁用账号），以及 Android 固定竖屏 `LoginScreen`、本地持久化会话免重复登录和默认 `https://falimora.cn/paper-eraser` 网关地址（保留低调的开发者/服务器切换次级入口）。
+  * 实现账号隔离的错题本及 A4 PDF 导出（详见 `docs/adr/007-mistake-book-and-a4-pdf-architecture.md`），含独立 SQLite 元数据、`/app/data` 下的媒体存储、回收站与彻底删除，以及固定竖屏 Android 裁剪直存、擦除后入库、一栏/两栏 PDF 下载与分享。
 * **严格禁止越界**：
   * **不要**在本批次实现“双模式”（Phase 2：`reconstruct` / OCR 题干重构 + VLM 排版重渲染）；双模式属于下一批次需求，仅保留清晰的接口扩展位即可。
-  * **不要**在本批次实现开放自助注册（Open Public Self-Registration）或任何支付、订单、订阅等商业化数据库 CRUD；持久化存储仅限于独立的轻量 SQLite 管理员/邀请码认证库，严禁扩展为完整用户中心或连接 `/opt/app` 的 `app-postgres-1`。
+  * **不要**在本批次实现开放自助注册（Open Public Self-Registration）或任何支付、订单、订阅等商业化数据库 CRUD；持久化存储仅限于独立的轻量 SQLite 管理员/邀请码认证库、错题库与其媒体目录，严禁扩展为完整用户中心或连接 `/opt/app` 的 `app-postgres-1`。
   * **严禁**向 Git 仓库提交 `local.properties`、`*.apk`、`*.aab`、`*.keystore`、`*.jks`，或将任何硬编码密码、`AUTH_JWT_SECRET`、`GATEWAY_ACCESS_TOKEN` 及 `TEXTIN_*` 密钥写入源码、资源文件（如 `strings.xml`）、`BuildConfig`、容器镜像或 Git 仓库。
 * **动手前先读知识库**：修改或新增任何模块前，必须先阅读 `README.md`、`docs/adr/` 与 `docs/kb/` 下的 4 份文档，确保设计与实测结论对齐。
 
@@ -53,4 +54,5 @@
 | `codex` | `6-luna` | `gpt-6-luna` | 轻量代码补丁、样板代码与简单修复 |
 | `deepseek` | `deepseek-flash` | `["deepseek-official","deepseek-flash"]` | 快速文本/契约核查、轻量脚本与高性价比辅助检查 |
 
-* **执行前选型流程**：每次开始新任务或委派子任务前，先对照上表确定执行模型（例如：代码实现与独立 Review 优先匹配 `codex` 对应档位，架构/编排优先 `antigravity`，轻量快速核查可用 `deepseek-flash` / `helium`），并在执行时显式绑定对应的 `providerInstanceId` 与 `model` ID。
+* **执行前选型流程**：每次开始新任务或委派子任务前，严格按 `docs/HARNESS.md` 第四节的「Harness 阶段与固定模型映射表」固定派发对应模型与思考等级（`antigravity` 用 `thought_level`，`codex` 用 `reasoningEffort` 且核心任务勿用默认 `low`，`deepseek` 用 `reasoning_effort`），不在运行时临时切换模型。其中 Stage 1 由 `gemini-4-hydrogen`、Stage 2 由 `gemini-4-neon` 负责；Stage 3 按职责固定分工（核心算法/引擎/并发存储由 `gpt-6.3-astra`，后端常规 API 与单测由 `gpt-6.2-sol`，三端契约/文档/Android UI 由 `gemini-4-hydrogen`，轻量补丁由 `gpt-6-luna`）；Stage 4 由主 Agent 或 `deepseek-flash` 执行；Stage 5 独立审查固定由 `gpt-6.3-astra` 负责；Stage 6 由主 Agent 或 `gemini-helium` 负责。
+* **正式开发 Harness 流程**：所有新功能或非琐碎修复必须遵循 `docs/HARNESS.md`——在 `docs/features/<NNN-slug>/` 下维护 `requirement.md`、`design.md`（含实施步骤）与 `harness-state.md`（记录每个阶段的步骤、状态、子 Agent 模型、思考等级与输出），严格按实施步骤编码并更新状态，交付前通过 `./scripts/verify.sh`（涉及 Android 时附加 `--android`）。

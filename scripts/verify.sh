@@ -3,6 +3,32 @@ set -euo pipefail
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
+FAST_MODE=false
+WITH_ANDROID=false
+
+for arg in "$@"; do
+    case "$arg" in
+        --fast)
+            FAST_MODE=true
+            ;;
+        --android)
+            WITH_ANDROID=true
+            ;;
+        -h|--help)
+            cat <<'EOF'
+Usage: ./scripts/verify.sh [--fast] [--android]
+  --fast     Run quick checks only (skip full backend unittest suite)
+  --android  Also run Android JVM unit tests (./gradlew testDebugUnitTest)
+EOF
+            exit 0
+            ;;
+        *)
+            echo "[fail] Unknown option: $arg" >&2
+            exit 1
+            ;;
+    esac
+done
+
 if ! command -v tsc >/dev/null 2>&1; then
     echo "[fail] tsc is required for the frontend type check and must be on PATH." >&2
     exit 1
@@ -53,6 +79,7 @@ fi
 echo "[check] Bash syntax"
 bash -n scripts/verify.sh
 bash -n scripts/deploy_aliyun.sh
+bash -n scripts/new_feature.sh
 
 echo "[check] Python syntax"
 "$PYTHON_BIN" -m compileall -q backend/src backend/tests
@@ -62,8 +89,13 @@ echo "[check] Backend tests use offline HTTP fixtures"
     TestSecurityGuardrails.test_backend_tests_do_not_invoke_live_http_clients \
     TestSecurityGuardrails.test_runtime_offline_network_guard_blocks_live_endpoints
 
-echo "[check] Backend unittest"
-"$PYTHON_BIN" -m unittest discover -s backend/tests -v
+if [[ "$FAST_MODE" == true ]]; then
+    echo "[check] Cross-end contracts (fast mode)"
+    "$PYTHON_BIN" -m unittest backend/tests/test_harness_guardrails.py -v
+else
+    echo "[check] Backend unittest"
+    "$PYTHON_BIN" -m unittest discover -s backend/tests -v
+fi
 
 echo "[check] TypeScript contracts"
 tsc --noEmit -p frontend/tsconfig.json
@@ -80,4 +112,9 @@ if [[ -n "$MYPY_BIN" ]]; then
     "$MYPY_BIN" backend/src backend/tests
 else
     echo "[skip] mypy not found"
+fi
+
+if [[ "$WITH_ANDROID" == true ]]; then
+    echo "[check] Android JVM unit tests"
+    (cd android && ./gradlew testDebugUnitTest)
 fi

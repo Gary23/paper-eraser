@@ -11,6 +11,7 @@ import com.papereraser.android.core.model.ComparisonMode
 import com.papereraser.android.core.model.ExportTarget
 import com.papereraser.android.core.model.NormalizedCropRectDto
 import com.papereraser.android.core.model.PortraitBottomBarTab
+import com.papereraser.android.feature.mistakes.PendingMistakeDraft
 
 /**
  * Unidirectional Data Flow (UDF) user & lifecycle intents for the fixed-portrait workspace.
@@ -29,6 +30,8 @@ sealed interface PortraitWorkspaceIntent {
     data class UpdateCropRect(val cropRect: NormalizedCropRectDto) : PortraitWorkspaceIntent
     data object ResetCropAndRotation : PortraitWorkspaceIntent
     data object ConfirmCropAndErase : PortraitWorkspaceIntent
+    data object PrepareDirectMistakeDraft : PortraitWorkspaceIntent
+    data object PrepareEditedMistakeDraft : PortraitWorkspaceIntent
 
     data class SubmitCapturedImage(val imageRef: RawCapturedImageRef) : PortraitWorkspaceIntent
     data object RetryLastFailedTask : PortraitWorkspaceIntent
@@ -60,6 +63,7 @@ sealed interface PortraitWorkspaceIntent {
 /** One-shot UI side effects emitted by the UDF ViewModel. */
 sealed interface PortraitWorkspaceEffect {
     data class ShowTransientBanner(val message: String) : PortraitWorkspaceEffect
+    data class MistakeDraftReady(val draft: PendingMistakeDraft) : PortraitWorkspaceEffect
     data class ExportCompleted(val outcome: ExportOutcome) : PortraitWorkspaceEffect
     data object RequestCameraPermission : PortraitWorkspaceEffect
 }

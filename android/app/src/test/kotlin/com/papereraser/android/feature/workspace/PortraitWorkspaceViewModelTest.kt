@@ -512,6 +512,74 @@ class PortraitWorkspaceViewModelTest {
         assertNull(f.state.canvasDocument)
     }
 
+    @Test fun directMistakeDraftUsesRotatedCropAndSkipsErase() = runTest {
+        val f = Fixture(this)
+        advanceUntilIdle()
+        f.vm.dispatch(BeginCropReview(image))
+        f.vm.dispatch(RotateCropClockwise90)
+        val rect = NormalizedCropRectDto(.1f, .2f, .6f, .7f)
+        f.vm.dispatch(UpdateCropRect(rect))
+        val ready = async(start = CoroutineStart.UNDISPATCHED) { f.vm.effects.first() }
+        f.vm.dispatch(PrepareDirectMistakeDraft)
+        f.vm.dispatch(PrepareDirectMistakeDraft)
+        assertTrue(f.state.isPreparingMistakeDraft)
+        advanceUntilIdle()
+        val draft = (ready.await() as PortraitWorkspaceEffect.MistakeDraftReady).draft
+        assertEquals(PreUploadEditAdjustment(90, rect), f.adjustment)
+        assertEquals(listOf("prepare"), f.calls)
+        assertTrue(f.requests.isEmpty())
+        assertArrayEquals(byteArrayOf(1), draft.imageBytes)
+        assertEquals(ImageFormat.JPEG, draft.imageFormat)
+        assertEquals(600, draft.widthPx)
+        assertEquals(400, draft.heightPx)
+        assertEquals(CROP_ROTATE_REVIEW, f.state.phase)
+        assertFalse(f.state.isPreparingMistakeDraft)
+    }
+
+    @Test fun editedMistakeDraftFlattensCommittedStrokes() = runTest {
+        val f = Fixture(this)
+        f.vm.dispatch(SubmitCapturedImage(image))
+        advanceUntilIdle()
+        f.vm.dispatch(SelectBrushTool(BrushToolKind.RESTORE_ORIGINAL))
+        f.vm.dispatch(BeginStroke(ScreenPoint(10f, 10f)))
+        f.vm.dispatch(EndStroke)
+        val stroke = f.state.strokeHistory.appliedStrokes.single()
+        f.vm.dispatch(BeginStroke(ScreenPoint(30f, 30f)))
+        val ready = async(start = CoroutineStart.UNDISPATCHED) { f.vm.effects.first() }
+        f.vm.dispatch(PrepareEditedMistakeDraft)
+        advanceUntilIdle()
+        val draft = (ready.await() as PortraitWorkspaceEffect.MistakeDraftReady).draft
+        assertEquals(800, draft.widthPx)
+        assertEquals(1200, draft.heightPx)
+        assertEquals("p.jpg", draft.filename)
+        assertEquals(listOf(stroke), f.exported)
+        assertEquals(FALLBACK_EDITING, f.state.phase)
+        assertEquals(1, f.requests.size)
+    }
+
+    @Test fun externalUnauthorizedCancelsDraftAndClearsSession() = runTest {
+        val f = Fixture(this)
+        advanceUntilIdle()
+        val next = object : EraseGatewayApi by f {
+            override fun withSessionBearer(bearerToken: String?): EraseGatewayApi {
+                f.withSessionBearer(bearerToken)
+                return if (bearerToken == null) f else this
+            }
+        }
+        f.nextGateway = next
+        f.vm.saveSettings(GatewaySettings())
+        advanceUntilIdle()
+        assertSame(next, f.vm.activeGateway.value)
+        f.vm.dispatch(BeginCropReview(image))
+        f.vm.dispatch(PrepareDirectMistakeDraft)
+        f.vm.handleExternalUnauthorized()
+        advanceUntilIdle()
+        assertExpired(f)
+        assertSame(f, f.vm.activeGateway.value)
+        assertFalse(f.state.isPreparingMistakeDraft)
+        assertTrue(f.calls.isEmpty())
+    }
+
     @Test fun retryUsesFreshIdAndRetainsManualAdjustment() = runTest {
         val f = Fixture(this)
         f.fail = true

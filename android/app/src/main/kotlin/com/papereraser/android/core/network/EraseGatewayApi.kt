@@ -6,11 +6,17 @@ import com.papereraser.android.core.model.AuthSessionDto
 import com.papereraser.android.core.model.AuthUserDto
 import com.papereraser.android.core.model.EraseMode
 import com.papereraser.android.core.model.EraseResponseDto
+import com.papereraser.android.core.model.ExportMistakePdfRequestDto
 import com.papereraser.android.core.model.HealthStatusDto
 import com.papereraser.android.core.model.ImageFormat
 import com.papereraser.android.core.model.InviteLoginRequestDto
 import com.papereraser.android.core.model.LoginRequestDto
+import com.papereraser.android.core.model.MistakeDeleteResponseDto
+import com.papereraser.android.core.model.MistakeItemDto
+import com.papereraser.android.core.model.MistakeListResponseDto
+import com.papereraser.android.core.model.MistakeMetaDto
 import com.papereraser.android.core.model.PreprocessOptionsDto
+import com.papereraser.android.core.model.UpdateMistakeRequestDto
 
 /**
  * Binary upload payload produced by `PreUploadImagePreparer` after client-side
@@ -70,6 +76,34 @@ data class SubmitEraseRequest(
     }
 }
 
+data class MistakeListQuery(
+    val trashed: Boolean = false,
+    val category: String? = null,
+    val tags: List<String> = emptyList(),
+    val minPracticeCount: Int? = null,
+    val maxPracticeCount: Int? = null,
+    val minCorrectCount: Int? = null,
+    val maxCorrectCount: Int? = null,
+    val limit: Int = 100,
+    val offset: Int = 0,
+)
+
+data class CreateMistakeRequest(
+    val payload: PreparedUploadPayload,
+    val category: String,
+    val tags: List<String> = emptyList(),
+    val title: String = "",
+    val practiceCount: Int = 0,
+    val correctCount: Int = 0,
+)
+
+data class ExportedPdfResponse(
+    val bytes: ByteArray,
+    val filename: String,
+    val pageCount: Int,
+    val itemCount: Int,
+)
+
 sealed interface GatewayResult<out T> {
     data class Success<T>(val data: T) : GatewayResult<T>
     data class Failure(
@@ -108,4 +142,23 @@ interface EraseGatewayApi {
 
     /** `GET /api/v1/artifacts/{artifact_id}` (or absolute resolved URL) — download image bytes. */
     suspend fun downloadArtifact(artifactUrl: String): GatewayResult<ByteArray>
+
+    suspend fun fetchMistakeMeta(): GatewayResult<MistakeMetaDto> = mistakesUnavailable()
+    suspend fun createMistake(request: CreateMistakeRequest): GatewayResult<MistakeItemDto> = mistakesUnavailable()
+    suspend fun listMistakes(query: MistakeListQuery = MistakeListQuery()): GatewayResult<MistakeListResponseDto> =
+        mistakesUnavailable()
+    suspend fun getMistake(mistakeId: String): GatewayResult<MistakeItemDto> = mistakesUnavailable()
+    suspend fun downloadMistakeImage(imageUrl: String): GatewayResult<ByteArray> = mistakesUnavailable()
+    suspend fun updateMistake(mistakeId: String, request: UpdateMistakeRequestDto): GatewayResult<MistakeItemDto> =
+        mistakesUnavailable()
+    suspend fun trashMistake(mistakeId: String): GatewayResult<MistakeItemDto> = mistakesUnavailable()
+    suspend fun restoreMistake(mistakeId: String): GatewayResult<MistakeItemDto> = mistakesUnavailable()
+    suspend fun deleteMistakePermanently(mistakeId: String): GatewayResult<MistakeDeleteResponseDto> =
+        mistakesUnavailable()
+    suspend fun exportMistakesPdf(request: ExportMistakePdfRequestDto): GatewayResult<ExportedPdfResponse> =
+        mistakesUnavailable()
+
+    private fun mistakesUnavailable() = GatewayResult.Failure(
+        ApiErrorDto("NOT_IMPLEMENTED", "Mistake book is unavailable on this gateway.", false),
+    )
 }

@@ -1,4 +1,9 @@
 <resources>
     <string name="app_name">Paper Eraser</string>
     <string name="share_paper">分享试卷</string>
+    <string name="tab_erase">试卷擦除</string>
+    <string name="tab_mistakes">错题本</string>
+    <string name="mistake_pdf_saved">已保存到下载目录</string>
+    <string name="mistake_pdf_open">打开 PDF</string>
+    <string name="mistake_pdf_share">分享 PDF</string>
 </resources>

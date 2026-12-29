@@ -31,6 +31,7 @@ from paper_eraser.ports.artifact_store import ArtifactStore
 API_PREFIX = "/api/v1"
 ROUTE_HEALTH = f"{API_PREFIX}/health"
 ROUTE_ERASE = f"{API_PREFIX}/erase"
+ROUTE_MISTAKES = f"{API_PREFIX}/mistakes"
 ROUTE_TASKS = f"{API_PREFIX}/tasks"
 ROUTE_ARTIFACTS = f"{API_PREFIX}/artifacts"
 

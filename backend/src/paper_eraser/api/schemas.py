@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
 from paper_eraser.domain.auth import AuthUser
-from paper_eraser.domain.enums import AuthRole
+from paper_eraser.domain.enums import AuthRole, ImageFormat, PdfLayoutMode
 from paper_eraser.domain.models import (
     CanonicalCoordinateSpace,
     ClientUploadConstraints,
@@ -205,3 +205,59 @@ class ApiErrorDTO:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+@dataclass(frozen=True, slots=True)
+class MistakeItemDTO:
+    id: str
+    title: str
+    category: str
+    tags: tuple[str, ...]
+    practice_count: int
+    correct_count: int
+    image_url: str
+    image_format: ImageFormat
+    width: int
+    height: int
+    file_size_bytes: int
+    created_at_epoch_s: int
+    updated_at_epoch_s: int
+    deleted_at_epoch_s: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class MistakeListResponseDTO:
+    items: tuple[MistakeItemDTO, ...]
+    total: int
+    trashed: bool
+
+
+@dataclass(frozen=True, slots=True)
+class MistakeMetaDTO:
+    categories: tuple[str, ...]
+    tags: tuple[str, ...]
+    preset_categories: tuple[str, ...]
+    preset_tags: tuple[str, ...]
+    max_pdf_items: int
+
+
+@dataclass(frozen=True, slots=True)
+class UpdateMistakeRequestDTO:
+    title: str | None = None
+    category: str | None = None
+    tags: tuple[str, ...] | None = None
+    practice_count: int | None = None
+    correct_count: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ExportMistakePdfRequestDTO:
+    mistake_ids: tuple[str, ...]
+    layout: PdfLayoutMode
+    sheet_title: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class MistakeDeleteResponseDTO:
+    id: str
+    status: str

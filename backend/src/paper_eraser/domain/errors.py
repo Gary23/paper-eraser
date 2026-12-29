@@ -155,3 +155,23 @@ class TaskConflictError(PaperEraserError):
 class UnauthorizedError(PaperEraserError):
     def __init__(self) -> None:
         super().__init__("Missing or invalid credentials.", code=ErrorCode.UNAUTHORIZED)
+
+
+class MistakeNotFoundError(PaperEraserError):
+    def __init__(self) -> None:
+        super().__init__("Mistake not found.", code=ErrorCode.MISTAKE_NOT_FOUND)
+
+
+class InvalidMistakeRequestError(PaperEraserError):
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code=ErrorCode.INVALID_MISTAKE_REQUEST)
+
+
+class MistakeConflictError(PaperEraserError):
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code=ErrorCode.MISTAKE_CONFLICT)
+
+
+class MistakeQuotaExceededError(PaperEraserError):
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code=ErrorCode.MISTAKE_QUOTA_EXCEEDED)

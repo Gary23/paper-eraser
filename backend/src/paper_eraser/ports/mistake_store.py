@@ -1,0 +1,36 @@
+"""Account-scoped access to the mistake book and its normalized images."""
+
+from collections.abc import Sequence
+from typing import Protocol
+
+from paper_eraser.domain.mistakes import (
+    MistakeFields,
+    MistakeList,
+    MistakeMeta,
+    MistakeQuery,
+    MistakeRecord,
+    MistakeUpdatePatch,
+)
+from paper_eraser.domain.models import ImagePayload
+
+
+class MistakeStore(Protocol):
+    def create(
+        self, owner_user_id: str, image_bytes: bytes, fields: MistakeFields
+    ) -> MistakeRecord: ...
+    def get(self, owner_user_id: str, mistake_id: str) -> MistakeRecord: ...
+    def read_image(self, owner_user_id: str, mistake_id: str) -> ImagePayload: ...
+    def list_mistakes(
+        self, owner_user_id: str, query: MistakeQuery | None = None
+    ) -> MistakeList: ...
+    def get_meta(self, owner_user_id: str) -> MistakeMeta: ...
+    def update(
+        self, owner_user_id: str, mistake_id: str, patch: MistakeUpdatePatch
+    ) -> MistakeRecord: ...
+    def trash(self, owner_user_id: str, mistake_id: str) -> MistakeRecord: ...
+    def restore(self, owner_user_id: str, mistake_id: str) -> MistakeRecord: ...
+    def delete_permanently(self, owner_user_id: str, mistake_id: str) -> None: ...
+    def get_many_active_in_order(
+        self, owner_user_id: str, mistake_ids: Sequence[str]
+    ) -> tuple[MistakeRecord, ...]: ...
+    def close(self) -> None: ...

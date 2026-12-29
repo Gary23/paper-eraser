@@ -95,5 +95,6 @@ data class PortraitWorkspaceUiState(
     val chrome: PortraitChromeState = PortraitChromeState(),
     val recovery: BackgroundRecoveryState = BackgroundRecoveryState(),
     val error: ApiErrorDto? = null,
+    val isPreparingMistakeDraft: Boolean = false,
     val pendingCropReview: PendingCropReviewState? = null,
 )

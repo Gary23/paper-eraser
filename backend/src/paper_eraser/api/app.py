@@ -7,7 +7,7 @@ import json
 import logging
 import re
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import replace
 from typing import Any, cast
 
@@ -38,19 +38,25 @@ from paper_eraser.api.auth import (
     build_auth_router,
     resolve_principal,
 )
+from paper_eraser.api.mistakes import build_mistake_router
 from paper_eraser.api.routes import (
     ROUTE_ARTIFACTS,
     ROUTE_ERASE,
     ROUTE_HEALTH,
+    ROUTE_MISTAKES,
     ROUTE_TASKS,
     EraseGatewayController,
 )
 from paper_eraser.api.schemas import ApiErrorDTO, EraseResponseDTO, HealthStatusDTO
+from paper_eraser.api.worker import run_request_worker
 from paper_eraser.config import AppSettings, load_dotenv_into_env
 from paper_eraser.domain.enums import EraseMode, ErrorCode, ImageFormat
 from paper_eraser.domain.errors import (
     ConfigurationError,
     InvalidImageError,
+    InvalidMistakeRequestError,
+    MistakeConflictError,
+    MistakeQuotaExceededError,
     PaperEraserError,
     UnsupportedModeError,
 )
@@ -62,6 +68,7 @@ from paper_eraser.domain.models import (
 from paper_eraser.pipeline import ErasePipeline
 from paper_eraser.ports import ArtifactStore, EraserProvider, ImagePreprocessor, TaskResultStore
 from paper_eraser.ports.auth_store import AuthStore
+from paper_eraser.ports.mistake_store import MistakeStore
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +77,7 @@ _MULTIPART_OVERHEAD_BYTES = 256 * 1024
 _MAX_MULTIPART_FILES = 1
 _MAX_MULTIPART_FIELDS = 10
 _AUTH_MAX_BODY_BYTES = 16 * 1024
+_MISTAKE_JSON_MAX_BODY_BYTES = 64 * 1024
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _TRUE_BOOLS = {"1", "true", "yes", "on"}
 _FALSE_BOOLS = {"0", "false", "no", "off"}
@@ -88,6 +96,10 @@ _HEIF_BRANDS = {
 }
 
 _ERROR_RESPONSES = {
+    ErrorCode.MISTAKE_NOT_FOUND: (404, "Mistake not found."),
+    ErrorCode.INVALID_MISTAKE_REQUEST: (400, "Invalid mistake request."),
+    ErrorCode.MISTAKE_CONFLICT: (409, "Mistake state conflict."),
+    ErrorCode.MISTAKE_QUOTA_EXCEEDED: (413, "Mistake quota exceeded."),
     ErrorCode.INVALID_IMAGE: (400, "Invalid or unsupported image upload."),
     ErrorCode.UNAUTHORIZED: (401, "Missing or invalid credentials."),
     ErrorCode.IMAGE_TOO_LARGE: (413, "Image exceeds the upload limit."),
@@ -105,8 +117,16 @@ _ERROR_RESPONSES = {
 }
 
 
-class _RequestBodyTooLargeError(Exception):
+def _is_mistake_route(path: str) -> bool:
+    return path == ROUTE_MISTAKES or path.startswith(f"{ROUTE_MISTAKES}/")
+
+
+class _RequestBodyTooLargeError(StarletteHTTPException):
     """Internal sentinel raised while streaming an oversized request body."""
+
+    def __init__(self) -> None:
+        # FastAPI wraps non-HTTP exceptions during multipart parsing as a 400.
+        super().__init__(413)
 
 
 class _GatewayGuardMiddleware:
@@ -124,7 +144,8 @@ class _GatewayGuardMiddleware:
     ) -> None:
         self.app = app
         self._max_body_bytes = max_body_bytes
-        self._erase_slots = anyio.CapacityLimiter(max_in_flight_erases)
+        self._pdf_export_limiter = anyio.CapacityLimiter(1)
+        self._upload_slots = anyio.CapacityLimiter(max_in_flight_erases)
         self._access_token = settings.gateway_access_token.encode()
         self._jwt_secret = settings.auth_jwt_secret
         self._auth_store = auth_store
@@ -146,8 +167,9 @@ class _GatewayGuardMiddleware:
                     retryable=True, headers={"Retry-After": str(retry_after)},
                 )
 
-        business_route = path == ROUTE_ERASE or path.startswith(
-            (f"{ROUTE_TASKS}/", f"{ROUTE_ARTIFACTS}/")
+        business_route = (
+            _is_mistake_route(path) or path == ROUTE_ERASE
+            or path.startswith((f"{ROUTE_TASKS}/", f"{ROUTE_ARTIFACTS}/"))
         )
         if path in {AUTH_ME, AUTH_LOGOUT} or (business_route and self._protect_business_routes):
             principal = await run_in_threadpool(
@@ -176,20 +198,32 @@ class _GatewayGuardMiddleware:
         auth_entry = is_post and path in {AUTH_LOGIN, AUTH_INVITE}
         auth_route = auth_entry or path in {AUTH_ME, AUTH_LOGOUT}
         erase_upload = is_post and path == ROUTE_ERASE
-        body_limit = self._max_body_bytes if erase_upload else _AUTH_MAX_BODY_BYTES
-        limit_code, limit_message = (
-            (ErrorCode.IMAGE_TOO_LARGE, "Image exceeds the upload limit.")
-            if erase_upload else
-            (ErrorCode.REQUEST_TOO_LARGE, "Authentication request exceeds the body limit.")
+        mistake_upload = is_post and path == ROUTE_MISTAKES
+        image_upload = erase_upload or mistake_upload
+        mistake_action = (
+            not image_upload and _is_mistake_route(path)
+            and scope["method"] in {"POST", "PATCH", "DELETE"}
         )
+        limited = image_upload or auth_route or mistake_action
+        if image_upload:
+            body_limit = self._max_body_bytes
+            limit_code, limit_message = ErrorCode.IMAGE_TOO_LARGE, "Image exceeds the upload limit."
+        elif mistake_action:
+            body_limit = _MISTAKE_JSON_MAX_BODY_BYTES
+            limit_code = ErrorCode.REQUEST_TOO_LARGE
+            limit_message = "Mistake request exceeds the body limit."
+        else:
+            body_limit = _AUTH_MAX_BODY_BYTES
+            limit_code = ErrorCode.REQUEST_TOO_LARGE
+            limit_message = "Authentication request exceeds the body limit."
         received_bytes = 0
         response_started = False
-        has_erase_slot = False
+        has_upload_slot = False
 
         async def limited_receive() -> Message:
             nonlocal received_bytes
             message = await receive()
-            if (erase_upload or auth_route) and message["type"] == "http.request":
+            if limited and message["type"] == "http.request":
                 received_bytes += len(message.get("body", b""))
                 if received_bytes > body_limit:
                     raise _RequestBodyTooLargeError()
@@ -206,20 +240,22 @@ class _GatewayGuardMiddleware:
             if rejection is not None:
                 await rejection(scope, receive, send)
                 return
-            if erase_upload or auth_route:
+            if limited:
                 content_length = _parse_content_length(scope.get("headers", []))
                 if content_length is not None and content_length < 0:
                     code = ErrorCode.INVALID_AUTH_REQUEST if auth_route else ErrorCode.INVALID_IMAGE
+                    if mistake_action:
+                        code = ErrorCode.INVALID_MISTAKE_REQUEST
                     response = _api_error_response(400, code.value, "Invalid Content-Length.")
                     await response(scope, receive, send)
                     return
                 if content_length is not None and content_length > body_limit:
                     raise _RequestBodyTooLargeError()
 
-            if erase_upload:
+            if image_upload:
                 try:
-                    self._erase_slots.acquire_nowait()
-                    has_erase_slot = True
+                    self._upload_slots.acquire_nowait()
+                    has_upload_slot = True
                 except anyio.WouldBlock:
                     response = _api_error_response(
                         503, ErrorCode.PROVIDER_TRANSIENT_ERROR.value,
@@ -229,11 +265,11 @@ class _GatewayGuardMiddleware:
                     await response(scope, receive, send)
                     return
 
-            if auth_route:
-                # Enforce the limit even on auth routes whose handler never reads a body.
+            if auth_route or mistake_action:
+                # Count streamed bytes before actions that never read their request body.
                 body: bytes | None = await Request(scope, limited_receive).body()
 
-                async def replay_auth_body() -> Message:
+                async def replay_body() -> Message:
                     nonlocal body
                     if body is None:
                         return await receive()
@@ -241,7 +277,12 @@ class _GatewayGuardMiddleware:
                     body = None
                     return message
 
-                await self.app(scope, replay_auth_body, tracked_send)
+                if is_post and path == f"{ROUTE_MISTAKES}/export-pdf":
+                    # Keep the slot through the last ASGI send, including slow clients.
+                    async with self._pdf_export_limiter:
+                        await self.app(scope, replay_body, tracked_send)
+                else:
+                    await self.app(scope, replay_body, tracked_send)
             else:
                 await self.app(scope, limited_receive, tracked_send)
         except _RequestBodyTooLargeError:
@@ -256,8 +297,8 @@ class _GatewayGuardMiddleware:
                 )
                 await response(scope, receive, send)
         finally:
-            if has_erase_slot:
-                self._erase_slots.release()
+            if has_upload_slot:
+                self._upload_slots.release()
 
 
 def _parse_content_length(headers: list[tuple[bytes, bytes]]) -> int | None:
@@ -536,7 +577,7 @@ def _build_router(
                 max_long_edge_px=max_long_edge_px or options.max_long_edge_px,
             ),
         )
-        return await anyio.to_thread.run_sync(call, limiter=preprocess_limiter)
+        return await run_request_worker(call, limiter=preprocess_limiter)
 
     @router.get(f"{ROUTE_TASKS}/{{task_id}}", dependencies=security)
     def get_task(task_id: str, request: Request) -> EraseResponseDTO:
@@ -571,7 +612,10 @@ def _register_error_handlers(app: FastAPI, settings: AppSettings) -> None:
     @app.exception_handler(PaperEraserError)
     async def handle_domain_error(_request: Request, exc: PaperEraserError) -> JSONResponse:
         status, message = _ERROR_RESPONSES.get(exc.code, (500, "Erase gateway failed."))
-        if isinstance(exc, InvalidImageError):
+        if isinstance(exc, (
+            InvalidImageError, InvalidMistakeRequestError,
+            MistakeConflictError, MistakeQuotaExceededError,
+        )):
             message = exc.message
         request_id = exc.provider_request_id
         for credential in (
@@ -589,6 +633,10 @@ def _register_error_handlers(app: FastAPI, settings: AppSettings) -> None:
     @app.exception_handler(RequestValidationError)
     async def handle_invalid_form(_request: Request, _exc: RequestValidationError) -> JSONResponse:
         route = _request.scope.get("route")
+        if _is_mistake_route(getattr(route, "path", "")):
+            return _api_error_response(
+                400, ErrorCode.INVALID_MISTAKE_REQUEST.value, "Invalid mistake request."
+            )
         if getattr(route, "path", None) in {AUTH_LOGIN, AUTH_INVITE}:
             return _api_error_response(
                 400, ErrorCode.INVALID_AUTH_REQUEST.value, "Invalid authentication request."
@@ -597,6 +645,10 @@ def _register_error_handlers(app: FastAPI, settings: AppSettings) -> None:
 
     @app.exception_handler(StarletteHTTPException)
     async def handle_http_exception(_request: Request, exc: StarletteHTTPException) -> JSONResponse:
+        if isinstance(exc, _RequestBodyTooLargeError):
+            return _api_error_response(
+                413, ErrorCode.IMAGE_TOO_LARGE.value, "Image exceeds the upload limit."
+            )
         code = ErrorCode.INVALID_IMAGE.value if exc.status_code == 400 else f"HTTP_{exc.status_code}"
         return _api_error_response(exc.status_code, code, "HTTP request could not be processed.")
 
@@ -624,6 +676,7 @@ def create_app(
     artifact_store: ArtifactStore | None = None,
     task_store: TaskResultStore | None = None,
     auth_store: AuthStore | None = None,
+    mistake_store: MistakeStore | None = None,
     load_dotenv: bool = True,
     preprocess_concurrency: int | None = None,
 ) -> FastAPI:
@@ -684,6 +737,23 @@ def create_app(
     )
     preprocess_limiter = anyio.CapacityLimiter(preprocess_concurrency)
 
+    def read_mistake_upload(file: StarletteUploadFile) -> bytes:
+        content = _read_upload(file, constraints.max_upload_bytes)
+        _detect_and_validate_image(content, accepted_formats=constraints.accepted_input_formats)
+        return content
+
+    owned_mistake_store = None
+    if mistake_store is None:
+        from paper_eraser.adapters.mistakes.sqlite_store import SqliteMistakeStore
+
+        owned_mistake_store = mistake_store = SqliteMistakeStore(
+            settings.mistake_db_path, settings.mistake_media_dir,
+            constraints=constraints,
+            max_long_edge_px=settings.preprocess.max_long_edge_px,
+            max_items_per_user=settings.mistake_max_items_per_user,
+            max_media_total_bytes=settings.mistake_max_media_total_mb * 1024 * 1024,
+            max_pdf_items=settings.mistake_pdf_max_items,
+        )
     owned_auth_store: SqliteAuthStore | None = None
     if auth_store is None:
         owned_auth_store = auth_store = SqliteAuthStore(settings.auth_db_path)
@@ -693,15 +763,14 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        try:
+        async with AsyncExitStack() as stack:
+            if owned_mistake_store is not None:
+                stack.push_async_callback(run_in_threadpool, owned_mistake_store.close)
+            if owned_auth_store is not None:
+                stack.push_async_callback(run_in_threadpool, owned_auth_store.close)
+            if owned_provider is not None:
+                stack.push_async_callback(run_in_threadpool, owned_provider.close)
             yield
-        finally:
-            try:
-                if owned_provider is not None:
-                    await run_in_threadpool(owned_provider.close)
-            finally:
-                if owned_auth_store is not None:
-                    await run_in_threadpool(owned_auth_store.close)
 
     app = FastAPI(
         title="Paper Eraser", lifespan=lifespan,
@@ -717,6 +786,14 @@ def create_app(
         )
     )
     app.include_router(build_auth_router(settings, auth_store))
+    app.include_router(
+        build_mistake_router(
+            settings, mistake_store,
+            token_required=protect_business_routes,
+            preprocess_limiter=preprocess_limiter,
+            read_upload=read_mistake_upload,
+        )
+    )
     _register_error_handlers(app, settings)
     app.add_middleware(
         _GatewayGuardMiddleware,

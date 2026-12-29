@@ -88,9 +88,27 @@ fun EditorScreen(
             IconButton({ send(ResetAllManualStrokes) }, enabled = state.strokeHistory.canUndo || state.strokeHistory.canRedo) {
                 Icon(Icons.Default.RestartAlt, "清空笔迹")
             }
-            IconButton({ state.lastCapturedImageRef?.let { send(BeginCropReview(it)) } }) { Icon(Icons.Default.CropRotate, "重新裁剪原图") }
-            IconButton(settings) { Icon(Icons.Default.Settings, "网关设置") }
+            if (state.currentUser != null) {
+                IconButton({ send(PrepareEditedMistakeDraft) }, enabled = !state.isPreparingMistakeDraft) {
+                    Icon(Icons.Default.BookmarkAdd, "存入错题本")
+                }
+            }
+            Box {
+                var menuOpen by remember { mutableStateOf(false) }
+                IconButton({ menuOpen = true }) { Icon(Icons.Default.MoreVert, "更多选项") }
+                DropdownMenu(menuOpen, { menuOpen = false }) {
+                    DropdownMenuItem(text = { Text("重新裁剪原图") }, onClick = {
+                        menuOpen = false
+                        state.lastCapturedImageRef?.let { send(BeginCropReview(it)) }
+                    })
+                    DropdownMenuItem(text = { Text("网关设置") }, onClick = {
+                        menuOpen = false
+                        settings()
+                    })
+                }
+            }
         }
+        if (state.isPreparingMistakeDraft) LinearProgressIndicator(Modifier.fillMaxWidth())
         Canvas(Modifier.fillMaxWidth().weight(1f).clipToBounds().background(MaterialTheme.colorScheme.surfaceContainerHighest)
             .onSizeChanged { if (it.width > 0 && it.height > 0) send(FitCanvas(it.width.toFloat(), it.height.toFloat())) }
             .pointerInput(state.canvasDocument, tab) { editGestures(tab == MANUAL_ERASE || tab == RESTORE_ORIGINAL, send) }) {
@@ -126,6 +144,12 @@ fun EditorScreen(
         ModalBottomSheet(onDismissRequest = { dismiss() }) {
             Column(Modifier.fillMaxWidth().padding(20.dp)) {
                 Text("导出洁净试卷", style = MaterialTheme.typography.titleLarge)
+                if (state.currentUser != null) {
+                    TextButton(modifier = Modifier.fillMaxWidth(), enabled = !state.isPreparingMistakeDraft, onClick = {
+                        dismiss()
+                        send(PrepareEditedMistakeDraft)
+                    }) { Text("存入错题本") }
+                }
                 for (target in ExportTarget.entries) {
                     TextButton(modifier = Modifier.fillMaxWidth(), onClick = {
                         dismiss()

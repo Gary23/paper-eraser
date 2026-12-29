@@ -54,7 +54,7 @@ SOURCE_COMMENTS = re.compile(
 )
 STRING_CONCAT = re.compile(r"""(["'])\s*\+\s*\1""")
 
-API_ENUMS = ("EraseMode", "TaskStatus", "ImageFormat", "BrushToolKind", "AuthRole")
+API_ENUMS = ("EraseMode", "TaskStatus", "ImageFormat", "BrushToolKind", "AuthRole", "PdfLayoutMode")
 EDITOR_ENUMS = (
     "EraseFillStrategy", "ComparisonMode", "GestureArbitrationMode",
     "PortraitBottomBarTab", "CanvasLayerId",
@@ -63,6 +63,10 @@ API_DTOS = (
     "ClientUploadConstraints", "HealthStatus", "CoordinateSpace",
     "ManualFallback", "EraseTimings", "EraseResponse", "ApiError",
     "AuthUser", "AuthSession", "LoginRequest", "InviteLoginRequest",
+)
+MISTAKE_DTOS = (
+    "MistakeItem", "MistakeListResponse", "MistakeMeta",
+    "UpdateMistakeRequest", "ExportMistakePdfRequest", "MistakeDeleteResponse",
 )
 EXPORT_TARGET_SEMANTIC_MAP = {
     "system_gallery": "MEDIA_STORE_GALLERY",
@@ -103,7 +107,7 @@ FORBIDDEN_HTTP_CALLS = {
 }
 TS_FIELD_RE = re.compile(r"^(?:readonly\s+)?(?P<name>[a-z][a-z0-9_]*)(?P<opt>\?)?\s*:\s*(?P<type>.+?)\s*;?\s*$")
 KT_FIELD_RE = re.compile(
-    r'^(?:@SerialName\("(?P<wire>[^"]+)"\)\s*)?(?:val|var)\s+(?P<name>[a-z][A-Za-z0-9]*)\s*:\s*(?P<type>[^=]+?)(?:\s*=.*)?$'
+    r'^(?:@SerialName\("(?P<wire>[^"]+)"\)\s*)?(?:val|var)\s+(?P<name>[a-z][A-Za-z0-9]*)\s*:\s*(?P<type>[^=]+?)(?:\s*=\s*(?P<default>.+))?$'
 )
 KT_BALANCED_ARGS_RE = re.compile(r"\((?:[^()]|\([^()]*\))*\)")
 
@@ -203,6 +207,8 @@ def canonicalize_python_type(annotation: ast.expr) -> tuple[str, bool]:
         "AuthRole": "AuthRole",
         "AuthUserDTO": "AuthUserDTO",
         "tuple[str, ...]": "list[str]",
+        "tuple[MistakeItemDTO, ...]": "list[MistakeItemDTO]",
+        "PdfLayoutMode": "PdfLayoutMode",
         "ImageFormat": "ImageFormat",
         "NormalizedCropRect": "NormalizedCropRectDTO",
         "ClientUploadConstraintsDTO": "ClientUploadConstraintsDTO",
@@ -234,6 +240,10 @@ def canonicalize_ts_type(raw_type: str) -> tuple[str, bool]:
         "AuthRole": "AuthRole",
         "AuthUserDTO": "AuthUserDTO",
         "ImageFormat[]": "list[ImageFormat]",
+        "ImageFormat": "ImageFormat",
+        "PdfLayoutMode": "PdfLayoutMode",
+        "string[]": "list[str]",
+        "MistakeItemDTO[]": "list[MistakeItemDTO]",
         "NormalizedOutputImageFormat[]": "list[ImageFormat]",
         "EraseMode[]": "list[EraseMode]",
         "BrushToolKind[]": "list[BrushToolKind]",
@@ -267,6 +277,10 @@ def canonicalize_kotlin_type(raw_type: str) -> tuple[str, bool]:
         "EraseMode": "EraseMode",
         "TaskStatus": "TaskStatus",
         "List<ImageFormat>": "list[ImageFormat]",
+        "ImageFormat": "ImageFormat",
+        "PdfLayoutMode": "PdfLayoutMode",
+        "List<String>": "list[str]",
+        "List<MistakeItemDto>": "list[MistakeItemDTO]",
         "List<EraseMode>": "list[EraseMode]",
         "List<BrushToolKind>": "list[BrushToolKind]",
         "NormalizedCropRectDto": "NormalizedCropRectDTO",
@@ -321,8 +335,8 @@ def split_kotlin_dto_params(body: str) -> list[str]:
     return lines
 
 
-def parse_kt_dto_fields(body: str, dto_name: str) -> dict[str, tuple[str, bool]]:
-    fields: dict[str, tuple[str, bool]] = {}
+def parse_kt_dto_fields(body: str, dto_name: str) -> dict[str, tuple[str, bool, str | None]]:
+    fields: dict[str, tuple[str, bool, str | None]] = {}
     for entry in split_kotlin_dto_params(body):
         match = KT_FIELD_RE.fullmatch(entry)
         if match is None:
@@ -332,7 +346,7 @@ def parse_kt_dto_fields(body: str, dto_name: str) -> dict[str, tuple[str, bool]]
         ).lower()
         if wire_name in fields:
             raise ValueError(f"Duplicate Kotlin field {wire_name!r} in {dto_name}Dto")
-        fields[wire_name] = canonicalize_kotlin_type(match.group("type"))
+        fields[wire_name] = (*canonicalize_kotlin_type(match.group("type")), match.group("default"))
     if not fields:
         raise ValueError(f"Empty Kotlin DTO: {dto_name}Dto")
     return fields
@@ -549,8 +563,14 @@ class TestCrossEndContracts(unittest.TestCase):
     def test_api_wire_enums_match_python_typescript_and_kotlin(self) -> None:
         python = ast.parse(read(BACKEND / "domain/enums.py"))
         classes = {node.name: node for node in python.body if isinstance(node, ast.ClassDef)}
-        typescript = without_source_comments(read(FRONTEND / "src/contracts/erase-api.ts"))
-        kotlin = without_source_comments(read(KOTLIN / "model/EraseApiModels.kt"))
+        typescript = without_source_comments(
+            read(FRONTEND / "src/contracts/erase-api.ts") + "\n"
+            + read(FRONTEND / "src/contracts/mistake-api.ts")
+        )
+        kotlin = without_source_comments(
+            read(KOTLIN / "model/EraseApiModels.kt") + "\n"
+            + read(KOTLIN / "model/MistakeModels.kt")
+        )
         for name in API_ENUMS:
             with self.subTest(enum=name):
                 values = [
@@ -620,8 +640,14 @@ class TestCrossEndContracts(unittest.TestCase):
             for node in models.body
             if isinstance(node, ast.ClassDef) and node.name in domain_dtos
         })
-        typescript = without_source_comments(read(FRONTEND / "src/contracts/erase-api.ts"))
-        kotlin = without_source_comments(read(KOTLIN / "model/EraseApiModels.kt"))
+        typescript = without_source_comments(
+            read(FRONTEND / "src/contracts/erase-api.ts") + "\n"
+            + read(FRONTEND / "src/contracts/mistake-api.ts")
+        )
+        kotlin = without_source_comments(
+            read(KOTLIN / "model/EraseApiModels.kt") + "\n"
+            + read(KOTLIN / "model/MistakeModels.kt")
+        )
         ts_optional_fields = {
             ("ApiError", "provider_request_id"),
             ("InviteLoginRequest", "device_label"),
@@ -630,7 +656,7 @@ class TestCrossEndContracts(unittest.TestCase):
             ("PreprocessOptions", "manual_crop_rect"),
         }
 
-        for name in (*API_DTOS, *domain_dtos):
+        for name in (*API_DTOS, *domain_dtos, *MISTAKE_DTOS):
             with self.subTest(dto=name):
                 ts_body = self.declaration(
                     typescript, rf"\binterface\s+{name}DTO\s*\{{([^}}]+)\}}", name,
@@ -643,7 +669,7 @@ class TestCrossEndContracts(unittest.TestCase):
                 kt_fields = parse_kt_dto_fields(kt_body, name)
 
                 py_fields = {
-                    node.target.id: canonicalize_python_type(node.annotation)
+                    node.target.id: (*canonicalize_python_type(node.annotation), node.value is not None)
                     for node in classes[f"{name}DTO"].body
                     if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)
                 }
@@ -655,8 +681,8 @@ class TestCrossEndContracts(unittest.TestCase):
                 self.assertEqual(ts_fields.keys(), py_fields.keys())
 
                 for field_name, (ts_type, ts_nullable, ts_optional) in ts_fields.items():
-                    kt_type, kt_nullable = kt_fields[field_name]
-                    py_raw_type, py_nullable = py_fields[field_name]
+                    kt_type, kt_nullable, kt_default = kt_fields[field_name]
+                    py_raw_type, py_nullable, py_optional = py_fields[field_name]
                     py_type = python_field_expected_type(name, field_name, py_raw_type)
 
                     self.assertTrue(
@@ -666,9 +692,11 @@ class TestCrossEndContracts(unittest.TestCase):
                     )
                     if name == "PreprocessOptions" and field_name == "manual_rotation_degrees":
                         self.assertEqual(ts_type, "right_angle_degrees")
+                    if name in MISTAKE_DTOS:
+                        self.assertEqual(kt_default, "null" if py_optional else None)
                     self.assertEqual(
                         ts_optional,
-                        (name, field_name) in ts_optional_fields,
+                        py_optional if name in MISTAKE_DTOS else (name, field_name) in ts_optional_fields,
                         f"TypeScript optionality mismatch in {name}.{field_name}",
                     )
                     if name == "PreprocessOptions" and field_name == "max_long_edge_px":

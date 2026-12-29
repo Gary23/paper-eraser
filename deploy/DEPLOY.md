@@ -57,6 +57,23 @@ docker compose -f deploy/docker-compose.yml exec paper-eraser-api python -m pape
 
 使用 `list-users` 查看账号；`reset-password --username` 重置管理员密码，`disable-user --username` 禁用账号，两者都会立即使该账号的既有会话失效。使用 `revoke-invite --id` 停止邀请码后续兑换。会话默认有效期为七天，登录与邀请码兑换共用按来源 IP 计算的滑动窗口，默认每 60 秒最多 10 次。
 
+## 错题本存储与 PDF 导出
+
+生产环境的 `/api/v1/mistakes` 及其子路径均需鉴权。每个登录账号拥有独立的错题本，运维令牌只能访问运维账号自己的错题。图片链接使用包含代理子路径的 `PUBLIC_BASE_URL`。
+
+Compose 将命名卷 `paper_eraser_data` 挂载到 `/app/data`。错题元数据和认证信息分库存储。备份时先停止网关写入，再一并备份整个卷，恢复时保留 `appuser` 的读写权限。回收站内的图片仍占用配额，彻底删除会同时清理记录和图片。
+
+| 环境变量 | 容器默认值 | 说明 |
+| --- | --- | --- |
+| `MISTAKE_DB_PATH` | `/app/data/paper_eraser_mistakes.db` | 错题 SQLite 文件，路径不能为空 |
+| `MISTAKE_MEDIA_DIR` | `/app/data/mistakes_media` | 归一化图片目录，路径不能为空 |
+| `MISTAKE_MAX_ITEMS_PER_USER` | `500` | 每账号题数上限，含回收站，最小 10 |
+| `MISTAKE_MAX_MEDIA_TOTAL_MB` | `1024` | 全库图片软配额，单位 MiB，最小 32 |
+| `MISTAKE_PDF_MAX_ITEMS` | `50` | 每次导出题数上限，可设为 1 至 100 |
+| `MISTAKE_PDF_FONT_PATH` | 空 | 自动探测中文字体，也可指定容器内可读的 TTF 或 TTC 绝对路径 |
+
+镜像包含文泉驿微米黑。网关串行生成一栏或两栏 A4 PDF，找不到可用中文字体时使用英文页眉与页码。导出文件直接返回客户端，不占用错题图片配额。
+
 ## 运维与回滚
 
 在服务器上执行以下命令查看服务状态。

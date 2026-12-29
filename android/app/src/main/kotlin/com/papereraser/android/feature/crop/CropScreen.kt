@@ -24,7 +24,12 @@ import kotlinx.coroutines.*
 import kotlin.math.abs
 
 @Composable
-fun CropScreen(review: PendingCropReviewState, send: (PortraitWorkspaceIntent) -> Unit) {
+fun CropScreen(
+    review: PendingCropReviewState,
+    isPreparingDraft: Boolean,
+    canSaveMistake: Boolean,
+    send: (PortraitWorkspaceIntent) -> Unit,
+) {
     val context = LocalContext.current
     var image by remember(review.imageRef) { mutableStateOf<ImageBitmap?>(null) }
     var failed by remember(review.imageRef) { mutableStateOf(false) }
@@ -56,9 +61,21 @@ fun CropScreen(review: PendingCropReviewState, send: (PortraitWorkspaceIntent) -
             }
         }
         Text("拖动四角调整范围，拖动框内移动选区", style = MaterialTheme.typography.bodySmall)
-        Row(Modifier.fillMaxWidth().padding(vertical = 16.dp), Arrangement.SpaceEvenly) {
-            OutlinedButton({ send(RotateCropClockwise90) }, enabled = image != null) { Text("旋转 90°") }
-            Button({ send(ConfirmCropAndErase) }, enabled = image != null) { Text("确认擦除") }
+        if (isPreparingDraft) LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 8.dp))
+        val enabled = image != null && !isPreparingDraft
+        val compactPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp)
+        Row(Modifier.fillMaxWidth().padding(vertical = 16.dp), Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(
+                { send(RotateCropClockwise90) }, Modifier.weight(1f), enabled, contentPadding = compactPadding,
+            ) { Text("旋转 90°", maxLines = 1, softWrap = false) }
+            if (canSaveMistake) {
+                FilledTonalButton(
+                    { send(PrepareDirectMistakeDraft) }, Modifier.weight(1.15f), enabled, contentPadding = compactPadding,
+                ) { Text("直接存错题", maxLines = 1, softWrap = false) }
+            }
+            Button(
+                { send(ConfirmCropAndErase) }, Modifier.weight(1f), enabled, contentPadding = compactPadding,
+            ) { Text("确认擦除", maxLines = 1, softWrap = false) }
         }
     }
 }

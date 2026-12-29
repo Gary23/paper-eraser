@@ -9,6 +9,7 @@ import com.papereraser.android.core.imaging.*
 import com.papereraser.android.core.model.*
 import com.papereraser.android.core.network.*
 import com.papereraser.android.feature.editor.*
+import com.papereraser.android.feature.mistakes.PendingMistakeDraft
 import com.papereraser.android.feature.workspace.PortraitWorkspaceIntent.*
 import com.papereraser.android.feature.workspace.PortraitWorkspacePhase.*
 import java.util.UUID
@@ -16,7 +17,7 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 
 class PortraitWorkspaceViewModel(
-    private var gateway: EraseGatewayApi,
+    gateway: EraseGatewayApi,
     private val preparer: PreUploadImagePreparer,
     val composer: FallbackLayerComposer,
     private val engine: ManualFallbackCanvasEngine,
@@ -36,6 +37,12 @@ class PortraitWorkspaceViewModel(
         private const val SESSION_EXPIRED = "登录已过期或已失效，请重新登录"
     }
 
+    private val mutableGateway = MutableStateFlow(gateway)
+    val activeGateway = mutableGateway.asStateFlow()
+    private var gateway: EraseGatewayApi
+        get() = mutableGateway.value
+        set(value) { mutableGateway.value = value }
+
     private var settings = store?.load() ?: GatewaySettings()
     private val mutable = MutableStateFlow(PortraitWorkspaceUiState(gatewayBaseUrl = settings.gatewayBaseUrl))
     val state = mutable.asStateFlow()
@@ -44,6 +51,7 @@ class PortraitWorkspaceViewModel(
     val effects = events.asSharedFlow()
     private var activeTaskJob: Job? = null
     private var exportJob: Job? = null
+    private var mistakeDraftJob: Job? = null
     private var postingTaskId: String? = null
     private var polling: Job? = null
     private var health: Job? = null
@@ -58,7 +66,7 @@ class PortraitWorkspaceViewModel(
             clearCredentials()
             mutable.value = currentState.copy(authErrorMessage = SESSION_EXPIRED)
         } else {
-            gateway = gateway.withSessionBearer(session?.bearerToken)
+            this.gateway = gateway.withSessionBearer(session?.bearerToken)
             if (session != null || settings.headerValue != null) enterWorkspace(verifyUser = true)
         }
     }
@@ -163,11 +171,15 @@ class PortraitWorkspaceViewModel(
         clearPaper(phase = LOGIN, user = null, authError = message)
     }
 
+    fun handleExternalUnauthorized() {
+        if (currentState.phase != LOGIN) returnToLogin(SESSION_EXPIRED)
+    }
+
     private fun GatewayResult.Failure.isUnauthorized() = httpStatusCode == 401 || error.code == "UNAUTHORIZED"
 
     private fun handleUnauthorized(failure: GatewayResult.Failure): Boolean {
         if (!failure.isUnauthorized()) return false
-        returnToLogin(SESSION_EXPIRED)
+        handleExternalUnauthorized()
         return true
     }
 
@@ -220,21 +232,36 @@ class PortraitWorkspaceViewModel(
                 mutable.value = currentState.copy(phase = CROP_ROTATE_REVIEW,
                     pendingCropReview = PendingCropReviewState(intent.imageRef), lastCapturedImageRef = intent.imageRef)
             }
-            RotateCropClockwise90 -> if (review != null) {
+            RotateCropClockwise90 -> if (review != null && !s.isPreparingMistakeDraft) {
                 val r = review.cropRect
                 mutable.value = s.copy(pendingCropReview = review.copy(
                     rotationDegrees = (review.rotationDegrees + 90) % 360,
                     cropRect = NormalizedCropRectDto(1f - r.bottom, r.left, 1f - r.top, r.right),
                 ))
             }
-            is UpdateCropRect -> if (review != null) {
+            is UpdateCropRect -> if (review != null && !s.isPreparingMistakeDraft) {
                 mutable.value = s.copy(pendingCropReview = review.copy(cropRect = clampNormalizedCropRect(intent.cropRect)))
             }
-            ResetCropAndRotation -> if (review != null) {
+            ResetCropAndRotation -> if (review != null && !s.isPreparingMistakeDraft) {
                 mutable.value = s.copy(pendingCropReview = PendingCropReviewState(review.imageRef))
             }
-            ConfirmCropAndErase -> if (review != null) {
+            ConfirmCropAndErase -> if (review != null && !s.isPreparingMistakeDraft) {
                 submit(review.imageRef, PreUploadEditAdjustment(review.rotationDegrees, review.cropRect))
+            }
+            PrepareDirectMistakeDraft -> if (review != null && s.currentUser != null) {
+                prepareMistakeDraft {
+                    val payload = preparer.prepareForUpload(
+                        review.imageRef, s.uploadConstraints, PreUploadEditAdjustment(review.rotationDegrees, review.cropRect),
+                    ).payload
+                    PendingMistakeDraft(payload.bytes, payload.format, payload.filename, payload.widthPx, payload.heightPx)
+                }
+            }
+            PrepareEditedMistakeDraft -> if (s.phase == FALLBACK_EDITING && s.currentUser != null) {
+                prepareMistakeDraft {
+                    val options = ExportCompositeOptions()
+                    val asset = composer.exportFlattenedComposite(s.strokeHistory.appliedStrokes, options)
+                    PendingMistakeDraft(asset.bytes, options.format, asset.suggestedFilename, asset.width, asset.height)
+                }
             }
             is SubmitCapturedImage -> submit(intent.imageRef, PreUploadEditAdjustment())
             RetryLastFailedTask -> if (s.phase == ERROR) retry()
@@ -264,6 +291,7 @@ class PortraitWorkspaceViewModel(
         authError: String? = null,
     ) {
         activeTaskJob?.cancel()
+        mistakeDraftJob?.cancel()
         exportJob?.cancel()
         polling?.cancel()
         postingTaskId = null
@@ -501,13 +529,32 @@ class PortraitWorkspaceViewModel(
             UndoStroke -> engine.undo()
             RedoStroke -> engine.redo()
             ResetAllManualStrokes -> engine.resetAllStrokes()
-            is ExportCleanPaper -> return export(intent.target)
+            is ExportCleanPaper -> {
+                if (!currentState.isPreparingMistakeDraft) export(intent.target)
+                return
+            }
             else -> return
         }
         mutable.value = currentState.copy(
             chrome = chrome, brushConfig = engine.getBrushConfig(), gestureMode = engine.getGestureMode(),
             viewport = engine.getViewportTransform(), strokeHistory = engine.getHistoryState(), activeStroke = engine.getActiveStroke(),
         )
+    }
+
+    private fun prepareMistakeDraft(prepare: suspend () -> PendingMistakeDraft) {
+        if (currentState.isPreparingMistakeDraft) return
+        mutable.value = currentState.copy(isPreparingMistakeDraft = true)
+        mistakeDraftJob = viewModelScope.launch(dispatcher) {
+            val effect = try {
+                PortraitWorkspaceEffect.MistakeDraftReady(prepare())
+            } catch (e: Exception) {
+                ensureActive()
+                PortraitWorkspaceEffect.ShowTransientBanner("无法准备错题图片，请重试")
+            }
+            ensureActive()
+            mutable.value = currentState.copy(isPreparingMistakeDraft = false)
+            events.emit(effect)
+        }
     }
 
     private fun export(target: ExportTarget) {

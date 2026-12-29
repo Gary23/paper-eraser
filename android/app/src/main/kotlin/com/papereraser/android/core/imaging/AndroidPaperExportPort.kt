@@ -11,6 +11,7 @@ import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.graphics.Paint
 import android.graphics.RectF
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.CancellationSignal
@@ -35,7 +36,7 @@ import java.nio.file.Files
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-class AndroidPaperExportPort(private val activity: Activity) : PaperExportPort {
+class AndroidPaperExportPort(private val activity: Activity) : PaperExportPort, PdfExportPort {
     override suspend fun export(asset: ExportedPaperAsset, target: ExportTarget): ExportOutcome = try {
         when (target) {
             ExportTarget.MEDIA_STORE_GALLERY -> withContext(Dispatchers.IO) { saveToGallery(asset) }
@@ -87,19 +88,7 @@ class AndroidPaperExportPort(private val activity: Activity) : PaperExportPort {
     }
 
     private suspend fun share(asset: ExportedPaperAsset): ExportOutcome {
-        val uri = withContext(Dispatchers.IO) {
-            val root = File(activity.cacheDir, "paper_exports")
-            if (!root.mkdirs() && !root.isDirectory) throw IOException("Could not create the share cache.")
-            // Each export gets a separate directory so existing share URIs stay valid.
-            val directory = Files.createTempDirectory(root.toPath(), "share-").toFile()
-            val file = File(directory, filename(asset))
-            file.writeBytes(asset.bytes)
-            val cutoff = System.currentTimeMillis() - 15 * 60 * 1_000L
-            root.listFiles()?.forEach { entry ->
-                if (entry != directory && entry.lastModified() < cutoff) entry.deleteRecursively()
-            }
-            FileProvider.getUriForFile(activity, "${activity.packageName}.files", file)
-        }
+        val uri = withContext(Dispatchers.IO) { cachedExportUri(asset.bytes, filename(asset), "share-") }
         return withContext(Dispatchers.Main) {
             val send = Intent(Intent.ACTION_SEND).apply {
                 type = asset.mimeType
@@ -110,6 +99,142 @@ class AndroidPaperExportPort(private val activity: Activity) : PaperExportPort {
             activity.startActivity(Intent.createChooser(send, activity.getString(R.string.share_paper)))
             ExportOutcome.SharedViaSystemSheet
         }
+    }
+
+    override suspend fun savePdfToDownloads(asset: ExportedPdfAsset): PdfExportOutcome = pdfExport {
+        withContext(Dispatchers.IO) {
+            val name = pdfFilename(asset.suggestedFilename)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                saveScopedPdf(asset.bytes, name)
+            } else {
+                saveLegacyPdf(asset.bytes, name)
+            }
+        }
+    }
+
+    @android.annotation.TargetApi(Build.VERSION_CODES.Q)
+    private fun saveScopedPdf(bytes: ByteArray, name: String): PdfExportOutcome {
+        val resolver = activity.contentResolver
+        val values = ContentValues().apply {
+            put(MediaStore.Downloads.DISPLAY_NAME, name)
+            put(MediaStore.Downloads.MIME_TYPE, PDF_MIME_TYPE)
+            put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/PaperEraser")
+            put(MediaStore.Downloads.IS_PENDING, 1)
+        }
+        val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            ?: throw IOException("Could not create a Downloads entry.")
+        var published = false
+        try {
+            val stream = resolver.openOutputStream(uri) ?: throw IOException("Could not open the Downloads entry.")
+            stream.use { it.write(bytes) }
+            val displayName = resolver.query(uri, arrayOf(MediaStore.Downloads.DISPLAY_NAME), null, null, null)
+                ?.use { if (it.moveToFirst()) it.getString(0) else null } ?: name
+            val completed = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+            if (resolver.update(uri, completed, null, null) != 1) throw IOException("Could not publish the PDF.")
+            published = true
+            return PdfExportOutcome.SavedToDownloads(uri.toString(), displayName)
+        } finally {
+            if (!published) resolver.delete(uri, null, null)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun saveLegacyPdf(bytes: ByteArray, name: String): PdfExportOutcome {
+        if (activity.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+            return PdfExportOutcome.Failed("请授予存储权限后保存 PDF。")
+        }
+        val downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        val directory = File(downloads, "PaperEraser")
+        if (!directory.mkdirs() && !directory.isDirectory) throw IOException("Could not create the Downloads directory.")
+
+        var file = File(directory, name)
+        var suffix = 1
+        while (!file.createNewFile()) {
+            file = File(directory, "${name.removeSuffix(".pdf")} (${suffix++}).pdf")
+        }
+        var saved = false
+        try {
+            file.writeBytes(bytes)
+            saved = true
+            return PdfExportOutcome.SavedToDownloads(Uri.fromFile(file).toString(), file.name)
+        } finally {
+            if (!saved) file.delete()
+        }
+    }
+
+    override suspend fun sharePdf(asset: ExportedPdfAsset): PdfExportOutcome = pdfExport {
+        val uri = withContext(Dispatchers.IO) {
+            cachedExportUri(asset.bytes, pdfFilename(asset.suggestedFilename), "pdf-")
+        }
+        withContext(Dispatchers.Main) {
+            val send = Intent(Intent.ACTION_SEND).apply {
+                type = PDF_MIME_TYPE
+                putExtra(Intent.EXTRA_STREAM, uri)
+                clipData = ClipData.newRawUri(null, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            activity.startActivity(Intent.createChooser(send, "分享 PDF"))
+            PdfExportOutcome.SharedViaSystemSheet
+        }
+    }
+
+    override suspend fun openPdf(asset: ExportedPdfAsset): PdfExportOutcome = pdfExport {
+        val uri = withContext(Dispatchers.IO) {
+            cachedExportUri(asset.bytes, pdfFilename(asset.suggestedFilename), "pdf-")
+        }
+        withContext(Dispatchers.Main) {
+            val view = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, PDF_MIME_TYPE)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            activity.startActivity(view)
+            PdfExportOutcome.OpenedInViewer
+        }
+    }
+
+    private suspend fun pdfExport(action: suspend () -> PdfExportOutcome): PdfExportOutcome = try {
+        action()
+    } catch (_: IOException) {
+        PdfExportOutcome.Failed("无法写入 PDF。")
+    } catch (_: SecurityException) {
+        PdfExportOutcome.Failed("没有导出 PDF 所需的权限。")
+    } catch (_: ActivityNotFoundException) {
+        PdfExportOutcome.Failed("系统中没有可用的 PDF 应用。")
+    } catch (_: IllegalStateException) {
+        PdfExportOutcome.Failed("系统导出服务不可用。")
+    }
+
+    private fun cachedExportUri(bytes: ByteArray, name: String, prefix: String): Uri {
+        val root = File(activity.cacheDir, "paper_exports")
+        if (!root.mkdirs() && !root.isDirectory) throw IOException("Could not create the share cache.")
+        // Each export gets a separate directory so existing share URIs stay valid.
+        val directory = Files.createTempDirectory(root.toPath(), prefix).toFile()
+        val file = File(directory, name)
+        val uri = try {
+            file.writeBytes(bytes)
+            FileProvider.getUriForFile(activity, "${activity.packageName}.files", file)
+        } catch (e: Exception) {
+            directory.deleteRecursively()
+            throw e
+        }
+        val cutoff = System.currentTimeMillis() - 15 * 60 * 1_000L
+        root.listFiles()?.forEach { entry ->
+            if (entry != directory && entry.lastModified() < cutoff) entry.deleteRecursively()
+        }
+        return uri
+    }
+
+    private fun pdfFilename(suggested: String): String {
+        val basename = suggested.substringAfterLast('/').substringAfterLast('\\')
+        val stem = basename.substringBeforeLast('.')
+            .filterNot { it.isISOControl() || it in ":*?<>|\"" }
+            .trim(' ', '.')
+            .take(60)
+        return "${stem.ifBlank { "mistakes" }}.pdf"
+    }
+
+    private companion object {
+        const val PDF_MIME_TYPE = "application/pdf"
     }
 
     private fun print(asset: ExportedPaperAsset): ExportOutcome {

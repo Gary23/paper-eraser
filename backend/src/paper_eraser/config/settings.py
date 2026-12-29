@@ -22,6 +22,8 @@ from paper_eraser.domain.models import ClientUploadConstraints, PreprocessOption
 
 DEFAULT_TEXTIN_ENDPOINT = "https://api.textin.com/ai/service/v1/handwritten_erase"
 DEFAULT_AUTH_DB_PATH = "tmp/paper_eraser_auth.db"
+DEFAULT_MISTAKE_DB_PATH = "tmp/paper_eraser_mistakes.db"
+DEFAULT_MISTAKE_MEDIA_DIR = "tmp/mistakes_media"
 _ROOT_PATH_SEGMENT = re.compile(r"[A-Za-z0-9._~-]+")
 
 
@@ -146,6 +148,12 @@ class AppSettings:
     auth_token_ttl_seconds: int = 604800
     auth_rate_limit_max_attempts: int = 10
     auth_rate_limit_window_seconds: int = 60
+    mistake_db_path: str = DEFAULT_MISTAKE_DB_PATH
+    mistake_media_dir: str = DEFAULT_MISTAKE_MEDIA_DIR
+    mistake_max_items_per_user: int = 500
+    mistake_max_media_total_mb: int = 1024
+    mistake_pdf_max_items: int = 50
+    mistake_pdf_font_path: str = ""
 
     def __post_init__(self) -> None:
         token = self.gateway_access_token.strip()
@@ -161,9 +169,18 @@ class AppSettings:
             ("AUTH_TOKEN_TTL_SECONDS", self.auth_token_ttl_seconds, 60),
             ("AUTH_RATE_LIMIT_MAX_ATTEMPTS", self.auth_rate_limit_max_attempts, 1),
             ("AUTH_RATE_LIMIT_WINDOW_SECONDS", self.auth_rate_limit_window_seconds, 1),
+            ("MISTAKE_MAX_ITEMS_PER_USER", self.mistake_max_items_per_user, 10),
+            ("MISTAKE_MAX_MEDIA_TOTAL_MB", self.mistake_max_media_total_mb, 32),
+            ("MISTAKE_PDF_MAX_ITEMS", self.mistake_pdf_max_items, 1),
         ):
             if type(value) is not int or value < minimum:
                 raise ConfigurationError(f"{name} must be an integer >= {minimum}.")
+        if self.mistake_pdf_max_items > 100:
+            raise ConfigurationError("MISTAKE_PDF_MAX_ITEMS must be <= 100.")
+        if not self.mistake_db_path.strip():
+            raise ConfigurationError("MISTAKE_DB_PATH must be nonempty.")
+        if not self.mistake_media_dir.strip():
+            raise ConfigurationError("MISTAKE_MEDIA_DIR must be nonempty.")
         if not self.auth_db_path.strip():
             raise ConfigurationError("AUTH_DB_PATH must be nonempty.")
         if self.max_in_flight_erases is not None and self.max_in_flight_erases < 1:
@@ -246,4 +263,16 @@ class AppSettings:
                 source.get("AUTH_RATE_LIMIT_WINDOW_SECONDS", "60"),
                 "AUTH_RATE_LIMIT_WINDOW_SECONDS", 1,
             ),
+            mistake_db_path=source.get("MISTAKE_DB_PATH", DEFAULT_MISTAKE_DB_PATH).strip(),
+            mistake_media_dir=source.get("MISTAKE_MEDIA_DIR", DEFAULT_MISTAKE_MEDIA_DIR).strip(),
+            mistake_max_items_per_user=_parse_minimum_int(
+                source.get("MISTAKE_MAX_ITEMS_PER_USER", "500"), "MISTAKE_MAX_ITEMS_PER_USER", 10
+            ),
+            mistake_max_media_total_mb=_parse_minimum_int(
+                source.get("MISTAKE_MAX_MEDIA_TOTAL_MB", "1024"), "MISTAKE_MAX_MEDIA_TOTAL_MB", 32
+            ),
+            mistake_pdf_max_items=_parse_minimum_int(
+                source.get("MISTAKE_PDF_MAX_ITEMS", "50"), "MISTAKE_PDF_MAX_ITEMS", 1
+            ),
+            mistake_pdf_font_path=source.get("MISTAKE_PDF_FONT_PATH", "").strip(),
         )
